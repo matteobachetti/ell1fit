@@ -38,7 +38,7 @@ import numpy as np
 from astropy.table import Table
 
 from .models import ORBITAL_DERIVATIVES, _load_and_validate_models, _orbital_epoch_offsets
-from .orbital_decay_model import spurious_tasc_from_pbdot_mismatch
+from .orbital_decay_model import POSTERIOR_PERCENTILES, spurious_tasc_from_pbdot_mismatch
 
 __all__ = [
     "MIN_EPOCHS_AFTER_PRUNING",
@@ -184,6 +184,8 @@ class EpochOrbit:
     tasc_err: tuple  #: (neg, pos), days
     pbdot: float  #: dimensionless, set on the parsed model via .quantity -- see from_row
     parfile_text: str = field(repr=False)  #: synthetic in-memory parfile, this row's own model
+    #: {percentile: TASC percentile minus the median, days}, for every stored percentile
+    tasc_percentiles: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_row(cls, fname, row):
@@ -217,6 +219,12 @@ class EpochOrbit:
             f"EPS1                {float(row['EPS1'])!r}\n"
             f"EPS2                {float(row['EPS2'])!r}\n"
         )
+        colnames = row.colnames if hasattr(row, "colnames") else row
+        tasc_percentiles = {
+            p: float((row[f"dTASC_{p}"] - row["dTASC_50"]) * row["dTASC_factor"])
+            for p in POSTERIOR_PERCENTILES
+            if f"dTASC_{p}" in colnames
+        }
         return cls(
             fname=fname,
             pepoch=float(row["PEPOCH"]),
@@ -224,6 +232,7 @@ class EpochOrbit:
             tasc_err=(float(tasc_err_days[0]), float(tasc_err_days[1])),
             pbdot=float(row["PBDOT"]),
             parfile_text=parfile_text,
+            tasc_percentiles=tasc_percentiles,
         )
 
 
