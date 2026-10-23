@@ -43,6 +43,7 @@ from .fitting import optimize_solution
 from .likelihoods import pletsch_clarke_likelihood
 from .likelihoods import rayleigh_as_likelihood
 from .models import _build_parameters_from_models
+from .models import _add_missing_spin_derivatives
 from .models import _load_and_validate_models
 from .outputs import _get_outroots
 from .outputs import _make_outroot_getter
@@ -587,6 +588,9 @@ def prepare_fit_state(
 
     requested_parameter_names = sorted(fit_parameters)
     _reject_unfittable_parameters(requested_parameter_names)
+    # A requested spin derivative the parfile omits is zero in that model:
+    # create it rather than refusing the fit (ref_model is a copy of model[0]).
+    _add_missing_spin_derivatives(model + [ref_model], requested_parameter_names)
     get_outroot = _make_outroot_getter(
         files,
         requested_parameter_names,
