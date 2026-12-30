@@ -121,10 +121,10 @@ Recorded so they are not attempted again:
 - **Fusing the log-sum into the compiled kernel with compensated summation:
   0.63×, i.e. slower.** A scalar loop calling ``log`` once per event loses badly
   to numpy's vectorised ``log``.
-- **Newton iteration for the deorbiting: 1.1× only.** The fixed-point iteration
-  already converges in about four passes, because the contraction factor
-  :math:`A_1\omega \approx 6\times10^{-4}` gains three decimal digits per pass.
-  The step is transcendental-bound, not iteration-bound.
+- **Newton iteration for the second-order orbit: 1.1× only.** The simpler
+  iteration used at the time already converged in about four passes. Newton's
+  method was adopted later for the exact orbit, where it solves Kepler's equation
+  and the time of emission together; see :doc:`design`.
 
 Optimizer reliability
 ---------------------
