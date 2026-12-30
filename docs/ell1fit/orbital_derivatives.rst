@@ -42,6 +42,13 @@ continued linearly beyond the outermost ones, and the density is
 passes exactly through every stored percentile, and is exactly Gaussian when
 the percentiles are.
 
+The tails beyond the 1st and 99th percentiles are Gaussian. Their width comes
+from the outermost percentiles, which are the noisiest, so it is not allowed to
+be smaller than the width implied by the last two percentiles on that side (for
+example the 90th and 99th), nor more than twice as large. Without these limits,
+a change of a fraction of a second in the 99th percentile could make a tail
+almost flat, and that epoch would hardly constrain the decay any more.
+
 This is the right likelihood only if the per-epoch ``TASC`` prior was flat
 over the orbit, which is what ``ell1fit`` uses with ``--ignore-uncertainties``
 or when the starting ``.par`` file has no ``TASC`` uncertainty. With an

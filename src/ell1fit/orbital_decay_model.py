@@ -54,6 +54,7 @@ import numpy as np
 __all__ = [
     "delta_tasc_model",
     "derivative_scale",
+    "END_SLOPE_LIMITS",
     "EpochPosteriors",
     "POSTERIOR_PERCENTILES",
     "log_likelihood_epoch_posteriors",
@@ -154,6 +155,14 @@ def spurious_tasc_from_pbdot_mismatch(delta_pbdot, dt_days, pb0_days):
 #: rebuilds each epoch's TASC posterior from those of them its input files carry.
 POSTERIOR_PERCENTILES = (1, 10, 16, 50, 84, 90, 99)
 
+#: Smallest and largest slope of the Gaussian score at the outermost percentiles,
+#: relative to its mean slope in the interval next to them. The tail is therefore
+#: between one and two times as wide as that interval alone suggests. Chosen on
+#: simulated posteriors (Gaussian, skewed, and Student t with 3 and 10 degrees of
+#: freedom): it predicts the density beyond the 99th percentile better than PCHIP's
+#: own slope, while the mean slope alone makes heavy tails far too thin.
+END_SLOPE_LIMITS = np.array([0.5, 1.0])
+
 
 class EpochPosteriors:
     """Each epoch's TASC posterior, rebuilt from its stored percentiles.
@@ -167,7 +176,8 @@ class EpochPosteriors:
 
     Each percentile ``p`` is mapped to its Gaussian score ``z = Phi^-1(p)``;
     ``z(offset)`` is interpolated with a monotone cubic (PCHIP) and continued
-    linearly beyond the outermost percentiles, so the tails are Gaussian. The
+    linearly beyond the outermost percentiles, so the tails are Gaussian, with
+    a width kept within :data:`END_SLOPE_LIMITS`. The
     density is ``phi(z) dz/d(offset)``. It is normalised by construction,
     smooth, reproduces every stored percentile exactly, and is exactly the
     Gaussian when the percentiles are. Two half-Gaussians of widths
@@ -194,12 +204,13 @@ class EpochPosteriors:
         splines = []
         for row in offsets:
             slopes = PchipInterpolator(row, z).derivative()(row)
-            # PCHIP's one-sided end slope can come out zero next to a much steeper
-            # interval, which would make that tail infinitely thin. The end
-            # interval's own mean slope keeps it Gaussian and the curve monotone.
+            # The end slopes set the widths of the tails. PCHIP extrapolates them
+            # from the last two intervals, so a small change of the outermost
+            # percentile can bring them to zero (a flat tail) or make them too
+            # steep. Limits relative to the end interval's mean slope avoid both.
             secants = np.diff(z) / np.diff(row)
-            slopes[0] = slopes[0] if slopes[0] > 0 else secants[0]
-            slopes[-1] = slopes[-1] if slopes[-1] > 0 else secants[-1]
+            for end in (0, -1):
+                slopes[end] = np.clip(slopes[end], *(END_SLOPE_LIMITS * secants[end]))
             splines.append(CubicHermiteSpline(row, z, slopes))
         self.knots = offsets
         self.z_ends = z[[0, -1]]

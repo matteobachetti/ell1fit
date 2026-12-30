@@ -185,6 +185,29 @@ def test_epoch_posterior_integrates_to_one_and_reproduces_its_percentiles():
         )
 
 
+@pytest.mark.parametrize("side", [-1, 1])
+def test_epoch_posterior_tail_does_not_hinge_on_the_last_percentile(side):
+    """The likelihood far from an epoch must change smoothly with its outermost percentile.
+    A plain PCHIP end slope can be arbitrarily close to zero, which makes the tail flat."""
+    gaussian = 10.0 * norm.ppf(np.array(POSTERIOR_PERCENTILES) / 100)
+    last = np.arange(20.0, 45.0, 0.2)
+    offsets = np.tile(gaussian, (last.size, 1))
+    if side > 0:
+        offsets[:, -1] = last
+    else:
+        offsets[:, 0] = -last
+    posteriors = EpochPosteriors(offsets)
+
+    # From 30 s (sigma is 10 s) the tail is heavy, and 0.2 s must not matter
+    far = posteriors.logpdf(np.full(last.size, side * 100.0))
+    assert np.max(np.abs(np.diff(far[last > 30]))) < 1.0
+
+    # The tail is at most twice as wide as the interval next to it, and never narrower
+    interval_width = (last - gaussian[-2]) / (norm.ppf(0.99) - norm.ppf(0.90))
+    ratio = 1 / posteriors.end_slopes[:, 0 if side < 0 else 1] / interval_width
+    assert np.all((ratio > 1 - 1e-9) & (ratio < 2 + 1e-9))
+
+
 def test_epoch_posterior_is_exactly_gaussian_when_its_percentiles_are():
     """Gaussian percentiles must give back the Gaussian itself, tails included, so the
     likelihood reduces to the usual chi-squared one for symmetric errors."""
