@@ -563,6 +563,55 @@ def test_jax_posterior_follows_a1dot_like_the_numba_one(tmp_path):
     )
 
 
+@pytest.mark.parametrize("eccentricity,warns", [(2e-3, False), (0.03, False), (0.1, True)])
+def test_parfile_warns_when_pint_would_compute_another_orbit(tmp_path, caplog, eccentricity, warns):
+    """A parfile says BINARY ELL1, which PINT computes only to third order in e.
+
+    The fit itself is exact, so at large e the parfile no longer reproduces it,
+    and the user has to know. 7.5 Hz and 22.2 lt-s put the limit at e = 0.055.
+    """
+    from pint.models import get_model
+
+    from ..create_parfile import update_model
+
+    source = open(os.path.join(os.path.dirname(__file__), "data", "events0.par")).read()
+    for name, value in (("EPS1", 0.6), ("EPS2", 0.8)):
+        source = re.sub(rf"^{name}\s.*$", f"{name} {value * eccentricity}", source, flags=re.M)
+    parfile = tmp_path / "eccentric.par"
+    parfile.write_text(source)
+    model = get_model(str(parfile))
+
+    with caplog.at_level("WARNING"):
+        update_model(model, {"PEPOCH": model.PEPOCH.value}, include_info=False)
+    assert ("third order in eccentricity" in caplog.text) is warns
+
+
+@pytest.mark.parametrize("om", [0.3, 1.1])
+def test_quoted_error_of_pint_ell1_is_the_real_one(om):
+    """The error of PINT's ELL1 used for that warning must match PINT itself."""
+    import astropy.units as u
+    from pint import ls
+    from pint.models.stand_alone_psr_binaries.ELL1_model import ELL1model
+
+    from ..create_parfile import pint_ell1_error
+
+    PB, A1, e = 218849.0, 22.215, 0.1
+    eps1, eps2 = e * np.sin(om), e * np.cos(om)
+    times = np.linspace(0, PB, 501)
+    ell1 = ELL1model()
+    ell1.update_input(
+        barycentric_toa=(56682 + times / 86400) * u.day,
+        PB=PB / 86400 * u.day,
+        TASC=56682 * u.day,
+        EPS1=eps1 * u.dimensionless_unscaled,
+        EPS2=eps2 * u.dimensionless_unscaled,
+        A1=A1 * ls,
+    )
+    exact = times - simple_ell1_deorbit_numba(times, PB, A1, 0.0, eps1, eps2)
+    difference = np.ptp(ell1.binary_delay().to_value(u.s) - exact) / 2
+    assert difference == pytest.approx(pint_ell1_error(eps1, eps2, A1), rel=0.05)
+
+
 def _model_with_stale_start_stop(tmp_path):
     """The test parfile plus START/FINISH far from any data, with FINISH before START."""
     from pint.models import get_model

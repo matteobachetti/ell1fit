@@ -23,6 +23,7 @@ Exposed as the ``ell1par`` command.
 
 import copy
 import os
+import numpy as np
 from astropy.table import Table
 from pint.models import get_model
 from . import splitext_improved
@@ -33,8 +34,43 @@ import logging
 __all__ = [
     "create_new_parfile",
     "main",
+    "pint_ell1_error",
     "update_model",
 ]
+
+#: Warn when PINT's version of the orbit differs from the fitted one by more
+#: than this, in cycles. It is below the phase precision of any X-ray fit.
+PINT_ELL1_WARNING_CYCLES = 1e-3
+
+
+def pint_ell1_error(EPS1, EPS2, A1):
+    """Largest error, in seconds, that PINT makes on an orbit with BINARY ELL1.
+
+    ell1fit fits an exact Keplerian orbit, but PINT computes ELL1 as a series up
+    to third order in the eccentricity. What it leaves out is ``0.65 e**4 A1``,
+    a number measured by comparing the two for ``e`` between 0.01 and 0.5; it
+    changes by less than 10% with ``e`` and with the orientation of the orbit.
+
+    Examples
+    --------
+    >>> round(float(pint_ell1_error(0.06, 0.08, 22.215)), 5)
+    0.00144
+    """
+    return 0.65 * np.hypot(EPS1, EPS2) ** 4 * np.abs(A1)
+
+
+def _warn_if_pint_computes_another_orbit(model):
+    """Log a warning if the orbit in ``model`` is too eccentric for PINT's ELL1."""
+    if "BinaryELL1" not in model.components:
+        return
+    eps1, eps2 = model.EPS1.value, model.EPS2.value
+    error = pint_ell1_error(eps1, eps2, model.A1.value) * abs(model.F0.value)
+    if error > PINT_ELL1_WARNING_CYCLES:
+        logging.warning(
+            f"Eccentricity {np.hypot(eps1, eps2):.3g}: the fitted orbit is exact, but PINT "
+            f"calculates BINARY ELL1 only to third order in eccentricity. Pulse phases "
+            f"calculated by PINT from this parfile will be off by up to {error:.2g} cycles."
+        )
 
 
 def update_model(model, value_dict, include_info=True):
@@ -159,6 +195,8 @@ def update_model(model, value_dict, include_info=True):
             parameter.value = value
             parameter.uncertainty_value = err
         parameter.frozen = False
+
+    _warn_if_pint_computes_another_orbit(new_model)
 
     include_info = include_info and os.name != "nt"
     try:
