@@ -15,19 +15,26 @@ Two conversions are easy to get wrong and are handled here:
     Not a PINT parameter at all. The per-file phase offset is expressed instead
     as ``TZRMJD``, the absolute-phase reference epoch, via
     ``TZRMJD = PEPOCH - Phase / F0``: a phase offset is a time offset of that
-    many rotations. The ``AbsPhase`` component is created if the input model
-    lacks one.
+    many rotations. It is a barycentric time at infinite frequency, so it is
+    written together with ``TZRSITE @`` and ``TZRFRQ inf``, replacing any
+    reference the input model had (which could be at a radio telescope).
+
+A fitted parameter that the input parfile lacks is added to the output. One that
+has no place in a parfile is reported with a warning.
 
 Exposed as the ``ell1par`` command.
 """
 
 import copy
 import os
+import re
 import numpy as np
 from astropy.table import Table
 from pint.models import get_model
+from pint.models.absolute_phase import AbsPhase
 from . import splitext_improved
 from .logging import configure_logging
+from .models import _add_missing_spin_derivatives
 import logging
 
 
@@ -73,6 +80,36 @@ def _warn_if_pint_computes_another_orbit(model):
         )
 
 
+def _fitted_parameter_names(value_dict):
+    """Names of the parameters fitted in a result row, from its ``d<par>_mean`` keys.
+
+    Examples
+    --------
+    >>> _fitted_parameter_names({"dF0_mean": 0.1, "dPhase_mean": 0, "F0": 7.5, "PB": 3})
+    ['F0', 'Phase']
+    """
+    matches = (re.match(r"^d(.+)_mean$", key) for key in value_dict)
+    return [match.group(1) for match in matches if match]
+
+
+def _set_phase_reference(model, tzrmjd, uncertainty):
+    """Make ``tzrmjd``, a barycentric time, the zero of the pulse phase in ``model``.
+
+    The whole ``AbsPhase`` component is replaced: keeping the ``TZRSITE`` or
+    ``TZRFRQ`` of the input model would make PINT read the new time as an
+    arrival time at that telescope and radio frequency.
+    """
+    if "AbsPhase" in model.components:
+        model.remove_component("AbsPhase")
+    reference = AbsPhase()
+    reference.TZRSITE.value = "@"
+    reference.TZRFRQ.value = np.inf
+    reference.TZRMJD.value = tzrmjd
+    reference.TZRMJD.uncertainty_value = uncertainty
+    reference.TZRMJD.frozen = False
+    model.add_component(reference)
+
+
 def update_model(model, value_dict, include_info=True):
     """Fold fit results into a copy of a timing model.
 
@@ -97,23 +134,19 @@ def update_model(model, value_dict, include_info=True):
 
     Notes
     -----
-    Only ``BinaryELL1`` and ``Spindown`` parameters are considered, plus
-    ``Phase``. The uncertainty written is the larger of the two one-sigma
-    half-widths, since a parfile has room for only a symmetric error.
+    Every fitted parameter is written, including those that ``model`` lacks:
+    spin derivatives are added to it, and ``Phase`` becomes ``TZRMJD``. A fitted
+    parameter that PINT does not know is named in a warning. The uncertainty
+    written is the larger of the two one-sigma half-widths, since a parfile has
+    room for only a symmetric error.
     """
     if hasattr(value_dict, "colnames"):
         value_dict = dict((key, value_dict[key]) for key in value_dict.colnames)
     new_model = copy.deepcopy(model)
-    # Note: phase must be after F0
-    pars = []
-    for component in model.components:
-        if component not in ["BinaryELL1", "Spindown"]:
-            continue
-        mod = model.components[component]
-        for par in mod.params:
-            pars.append(par)
-
-    pars.append("Phase")
+    fitted = _fitted_parameter_names(value_dict)
+    _add_missing_spin_derivatives([new_model], fitted)
+    # Phase goes last, because TZRMJD is calculated with the fitted F0
+    fitted.sort(key=lambda par: par == "Phase")
 
     PEPOCH = value_dict["PEPOCH"]
     if PEPOCH != new_model.PEPOCH.value:
@@ -125,8 +158,12 @@ def update_model(model, value_dict, include_info=True):
         if key in value_dict:
             getattr(new_model, par).value = value_dict[key]
 
-    for par in pars:
-        if f"d{par}_mean" not in value_dict:
+    for par in fitted:
+        if par != "Phase" and par not in new_model.params:
+            logging.warning(
+                f"{par} was fitted, but it is not a parameter of the timing model: "
+                f"it is missing from the output parfile."
+            )
             continue
         if par != "Phase":
             logging.info(f"Updating {par}")
@@ -143,25 +180,7 @@ def update_model(model, value_dict, include_info=True):
         if par == "Phase":
             tzrmjd = -value / new_model.F0.value / 86400 + PEPOCH
             tzrmjd_uncert = err / new_model.F0.value / 86400
-
-            if "TZRMJD" not in new_model:
-                from pint.models.absolute_phase import AbsPhase
-
-                absph = AbsPhase()
-                absph.TZRMJD.value = tzrmjd
-                absph.TZRMJD.frozen = False
-                absph.TZRMJD.uncertainty_value = tzrmjd_uncert
-                absph.TZRSITE.value = "@"
-                absph.TZRFRQ.value = 0.0
-                new_model.add_component(absph)
-
-            try:
-                new_model.TZRMJD.value = tzrmjd
-                new_model.TZRMJD.uncertainty_value = tzrmjd_uncert
-                new_model.TZRMJD.frozen = False
-                # new_model.TZRMJD.value =  PEPOCH
-            except ValueError:
-                pass
+            _set_phase_reference(new_model, tzrmjd, tzrmjd_uncert)
             continue
         if par == "PB":
             value /= 86400
