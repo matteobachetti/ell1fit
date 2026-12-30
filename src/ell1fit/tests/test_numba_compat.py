@@ -110,39 +110,16 @@ def test_compiled_kernels_agree_with_the_pure_python_fallback():
     if not compat.HAS_NUMBA:
         pytest.skip("numba is not installed, so there is nothing to compare against")
 
-    from ell1fit.phase_utils import simple_ell1_deorbit_numba
-
-    def pure_python_deorbit(times, PB, A1, TASC, EPS1, EPS2, tolerance=1e-8):
-        omega = 2 * np.pi / PB
-        out = np.empty_like(times)
-        for i in range(times.size):
-            t = times[i] - TASC
-            out[i] = t - A1 * np.sin(omega * t)
-            old = out[i] + 2 * tolerance + 1.0
-            n = 0
-            while np.abs(out[i] - old) > tolerance and n < 1000:
-                old = out[i]
-                phase = omega * out[i]
-                out[i] = t - A1 * (
-                    np.sin(phase)
-                    - 0.5 * (EPS1 * np.cos(2 * phase) - EPS2 * np.sin(2 * phase))
-                    - (1 / 8)
-                    * (
-                        -2 * EPS1 * EPS2 * np.cos(phase)
-                        + 6 * EPS1 * EPS2 * np.cos(3 * phase)
-                        + 3 * EPS1**2 * np.sin(phase)
-                        + 5 * EPS2**2 * np.sin(phase)
-                        + 3 * EPS1**2 * np.sin(3 * phase)
-                        - 3 * EPS2**2 * np.sin(3 * phase)
-                    )
-                )
-                n += 1
-            out[i] += TASC
-        return out
+    from ell1fit.phase_utils import _keplerian_shape, simple_ell1_deorbit_numba
 
     times = np.linspace(0, 1e5, 500)
-    args = (218849.0, 22.215, 0.0, 1.5e-4, -2.1e-4)
-    compiled = simple_ell1_deorbit_numba(times, *args, 1e-8)
-    interpreted = pure_python_deorbit(times, *args, 1e-8)
+    PB, A1, EPS1, EPS2 = 218849.0, 22.215, 0.1, -0.2
+    compiled = simple_ell1_deorbit_numba(times, PB, A1, 0.0, EPS1, EPS2, 1e-8)
+    # What the fallback leaves in place of a compiled kernel: the plain function.
+    omega = 2 * np.pi / PB
+    interpreted = [
+        t - A1 * _keplerian_shape.py_func(omega * t, omega * A1, EPS1, EPS2, omega * 1e-8, 1000)
+        for t in times
+    ]
 
     assert np.max(np.abs(compiled - interpreted)) < 1e-9

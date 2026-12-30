@@ -29,9 +29,39 @@ ephemeris predicts, by
 
 ``ell1decay`` takes one ``ell1fit`` result file per epoch, forms
 :math:`\Delta T_{\rm asc}` for each, and fits that curve. The per-epoch
-``TASC`` uncertainties are generally asymmetric, so the likelihood is a
-split-normal one, picking the negative or positive error bar per point
-according to which side of the model the point falls on.
+``TASC`` uncertainties are generally asymmetric, and what each per-epoch
+fit actually returns is a posterior on ``TASC``, summarised by its 1st, 10th,
+16th, 50th, 84th, 90th and 99th percentiles. The likelihood uses that
+posterior itself: each epoch contributes the posterior's density at the
+``TASC`` the decay model predicts. The density is rebuilt from the stored
+percentiles (:class:`ell1fit.orbital_decay_model.EpochPosteriors`): each
+percentile is mapped to its Gaussian score :math:`z = \Phi^{-1}(p)`,
+:math:`z` is interpolated across the percentiles with a monotone cubic and
+continued linearly beyond the outermost ones, and the density is
+:math:`\phi(z)\,{\rm d}z/{\rm d}t`. This curve is normalised, smooth,
+passes exactly through every stored percentile, and is exactly Gaussian when
+the percentiles are.
+
+The tails beyond the 1st and 99th percentiles are Gaussian. Their width comes
+from the outermost percentiles, which are the noisiest, so it is not allowed to
+be smaller than the width implied by the last two percentiles on that side (for
+example the 90th and 99th), nor more than twice as large. Without these limits,
+a change of a fraction of a second in the 99th percentile could make a tail
+almost flat, and that epoch would hardly constrain the decay any more.
+
+This is the right likelihood only if the per-epoch ``TASC`` prior was flat
+over the orbit, which is what ``ell1fit`` uses with ``--ignore-uncertainties``
+or when the starting ``.par`` file has no ``TASC`` uncertainty. With an
+informative ``TASC`` prior, the stored posterior includes that prior, and
+``ell1decay`` would count it again.
+
+Up to version 0.3.2.dev262, the likelihood was instead built from two
+half-Gaussians of widths ``50-16`` and ``84-50``, each holding half the
+probability. That curve is normalised but jumps at the median, ignores the
+shape of the tails, and applied ``84-50`` when the model fell *below* the
+median, which is the wrong side for a posterior. On the 11 epochs of M82 X-2,
+switching to the posterior curve moved ``ln BF`` (M1/M0) by 0.02 and
+``PBDOT`` by 0.06 sigma.
 
 Three models, two Bayes factors
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -223,12 +253,11 @@ happened to land near zero (:math:`\mu/s = -0.20`) agreed to 0.8%.
 
 **With asymmetric TASC errors the posterior is not Gaussian at all.** This is
 the case that matters, since real ``ell1fit`` output has asymmetric error
-bars — it is why the likelihood is split-normal in the first place. That
-likelihood picks each point's sigma from the *sign* of its residual, so the
-log-likelihood is piecewise quadratic, with a kink wherever a residual crosses
-zero. With equal error bars the curvature is constant and the posterior is
-exactly Gaussian; with unequal ones the curvature jumps in magnitude and sign.
-Measured on five asymmetric-error datasets, the ratio
+bars. With Gaussian per-epoch posteriors the log-likelihood is quadratic and
+the posterior on the coefficients is exactly Gaussian; skewed per-epoch
+posteriors make it skewed too. With the earlier half-Gaussian likelihood
+(see above), whose curvature jumped wherever a residual crossed zero, and
+measured on five asymmetric-error datasets, the ratio
 :math:`h_{3\sigma}/h_{1\sigma}` ranged from **2.32 to 4.01** against the
 Gaussian 3.000, with excess kurtosis from −0.94 to +1.27 — and it is not
 sampler noise: on one dataset the ratio held at 1.66/2.32 through

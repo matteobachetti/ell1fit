@@ -14,14 +14,11 @@ __all__ = [
     "_calculate_absolute_phases",
     "_calculate_phases",
     "_mjd_to_sec",
-    "_second_order_coefficients",
     "add_circular_orbit_numba",
     "add_ell1_orbit_numba",
     "fast_phase",
     "folded_profile",
     "interp_nb",
-    "ELL1_TRUNCATION_COEFFICIENT",
-    "ell1_truncation_error",
     "orbit_is_invertible",
     "phases_around_zero",
     "phases_from_zero_to_one",
@@ -32,10 +29,10 @@ __all__ = [
 
 simple_freq_re = re.compile(r"^d?F([0-9]+)")
 
-#: Safety cap on the deorbiting fixed-point iteration. Legitimate parameters
-#: converge in a handful of passes -- a projected velocity of 1e-3 c needs about
-#: five -- so this is never reached in normal use. It exists so that no input can
-#: make the loop run forever; see :func:`orbit_is_invertible`.
+#: Safety cap on the deorbiting iteration. Legitimate parameters converge in a
+#: handful of passes -- two for the orbit of M82 X-2, about ten close to e = 1 --
+#: so this is never reached in normal use. It exists so that no input can make
+#: the loop run forever; see :func:`orbit_is_invertible`.
 MAX_DEORBIT_ITERATIONS = 1000
 
 
@@ -75,83 +72,45 @@ def _compile_variants(func, **flags):
 class NonInvertibleOrbitError(ValueError):
     """Raised when orbital parameters make arrival time non-invertible.
 
-    Deorbiting solves ``t_emit = t_obs - A1 * sin(omega * t_emit)`` by fixed-point
-    iteration, which converges only while the map is a contraction. See
+    Deorbiting solves ``t_emit + delay(t_emit) = t_obs``, which has a single
+    solution only while photons arrive in the order they were emitted. See
     :func:`orbit_is_invertible` for what that means physically.
     """
-
-
-#: Coefficient of the ELL1 truncation law, measured against exact Keplerian
-#: orbits: the RMS phase error left by stopping the Roemer delay at ``O(e**2)``
-#: is ``ELL1_TRUNCATION_COEFFICIENT * e**3 * A1 * F0`` cycles, after a fit has
-#: absorbed what it can into ``A1``, ``TASC``, ``EPS1``, ``EPS2`` and a constant.
-#: Measured at 0.2357 and **independent of omega** to four digits across ten
-#: values, which is why one number suffices. See ``docs/ell1fit/design.rst``.
-ELL1_TRUNCATION_COEFFICIENT = 0.236
-
-
-def ell1_truncation_error(EPS1, EPS2, A1, F0):
-    """Phase error, in cycles, from ELL1 truncating the orbit at ``O(e**2)``.
-
-    ELL1 expands the Roemer delay in eccentricity; this package carries the
-    ``O(e**2)`` terms, so what remains scales as :math:`e^3`. The residual lives
-    almost entirely in the ``3 Phi`` harmonics, which are orthogonal to every
-    direction the model can move in -- so exceeding this costs *sensitivity*,
-    through unmodelled structure smearing the profile, rather than biasing the
-    recovered eccentricity. At ``e = 0.01`` the recovered ``e`` is biased by
-    only 2.7e-5 relative, some three orders of magnitude below its statistical
-    error.
-
-    Parameters
-    ----------
-    EPS1, EPS2 : float
-        Laplace-Lagrange parameters; only their quadrature sum matters.
-    A1 : float
-        Projected semi-major axis, light-seconds.
-    F0 : float
-        Spin frequency, Hz.
-
-    Returns
-    -------
-    float
-        RMS phase error in cycles. Compare it against the precision the data
-        support; :func:`ell1fit.pipeline._warn_on_eccentric_orbit` does.
-
-    Examples
-    --------
-    >>> round(ell1_truncation_error(1.2e-3, -1.6e-3, 22.215, 7.5), 10)
-    3.15e-07
-    """
-    eccentricity = np.hypot(EPS1, EPS2)
-    return ELL1_TRUNCATION_COEFFICIENT * eccentricity**3 * np.abs(A1) * np.abs(F0)
 
 
 def orbit_is_invertible(PB, A1, EPS1=0.0, EPS2=0.0):
     """Whether arrival time can be inverted for these orbital parameters.
 
-    The deorbiting iteration contracts only while
-    ``|A1| * omega * (1 + |EPS1| + |EPS2|) < 1``. That expression has a direct
-    physical reading: ``A1`` is in light-seconds and ``omega`` in radians per
-    second, so ``A1 * omega`` is the projected orbital velocity **in units of
-    c**. The condition is therefore simply that the pulsar's projected motion is
-    subluminal -- with the eccentricity terms adding their contribution.
+    Photons arrive in the order they were emitted only while the pulsar moves
+    towards us more slowly than light. For a Keplerian orbit the largest speed of
+    approach, in units of c, is::
+
+        2 pi |A1| / PB * (1 - EPS2) / sqrt(1 - e**2)
+
+    (``1 + EPS2`` if ``A1`` is negative), and this has to be below 1. ``A1`` is
+    in light-seconds, so ``2 pi A1 / PB`` is the projected orbital velocity of a
+    circular orbit in units of c.
 
     Beyond it the arrival-time map is not monotonic in emission time, so no
     inverse exists and no iteration scheme can find one. Real pulsars sit around
     ``1e-3``, many orders of magnitude inside the limit; a fit only reaches this
     region when an optimizer or sampler probes a wild trial position.
 
+    An eccentricity of 1 or more is not an orbit, and is refused as well.
+
     Returns
     -------
     bool
         True when deorbiting is well posed.
     """
-    if PB == 0 or not np.isfinite(PB) or not np.isfinite(A1):
+    e_squared = EPS1 * EPS1 + EPS2 * EPS2
+    # Written so that a NaN anywhere gives False.
+    if PB == 0 or not np.isfinite(PB) or not np.isfinite(A1) or not e_squared < 1:
         return False
     velocity_over_c = np.abs(A1) * 2 * np.pi / np.abs(PB)
     # bool() rather than leaking a numpy scalar: this is a predicate, and its
     # callers and its docstring both promise a plain bool.
-    return bool(velocity_over_c * (1 + np.abs(EPS1) + np.abs(EPS2)) < 1.0)
+    return bool(velocity_over_c * (1 - np.sign(A1) * EPS2) < np.sqrt(1 - e_squared))
 
 
 @njit
@@ -263,100 +222,108 @@ def add_circular_orbit_numba(times, PB, A1, TASC):
 
 
 @njit(fastmath=True)
-def _second_order_coefficients(EPS1, EPS2):
-    """Harmonic coefficients of the Roemer delay including the o(e^2) terms.
+def _keplerian_shape(target, velocity, EPS1, EPS2, tolerance, max_iter):
+    """Exact Roemer delay of a Keplerian orbit, divided by ``A1``.
 
-    ELL1 as normally written keeps only first order in eccentricity. Wex and
-    Zhu's o(e^2) extension -- the ``dre`` expression in tempo's ``bnryell1.f``,
-    and what PINT computes -- adds terms in ``Phi`` and ``3 Phi``::
+    With ``h = EPS1 = e sin(w)``, ``k = EPS2 = e cos(w)`` and ``F`` the eccentric
+    anomaly plus ``w``, Kepler's equation and the delay are::
 
-        delay / A1 = a1s sin(Phi)  + a1c cos(Phi)
-                   + a2s sin(2Phi) + a2c cos(2Phi)
-                   + a3s sin(3Phi) + a3c cos(3Phi)
+        2 pi (t_emit - TASC) / PB = F + h cos(F) - k sin(F)
+        delay / A1 = (1 - b k**2) sin(F) + b h k cos(F) + h / 2
+        b = 1 / (1 + sqrt(1 - e**2))
 
-    Collecting the block into six coefficients lets the kernels evaluate it with
-    two transcendental calls instead of five, by getting the multiple angles
-    from ``sin(Phi)`` and ``cos(Phi)`` through the standard identities. That
-    matters because the deorbiting iteration is transcendental-bound: it is the
-    reason the higher-order option is affordable at all.
+    There is no approximation in ``e``, and ``w`` never appears alone, so nothing
+    special happens at ``e = 0``. It is eq. 17 of Pal (2009), projected on the
+    line of sight. The physical constant is ``-h``: ``3 h / 2`` is added because
+    ELL1 leaves it out, and with it ``TASC`` keeps the meaning it has in ELL1,
+    in tempo and in PINT. See ``docs/ell1fit/design.rst``.
 
-    Setting ``EPS1 = EPS2 = 0`` gives ``(1, 0, 0, 0, 0, 0)``, a circular orbit.
+    Parameters
+    ----------
+    target : float
+        Orbital phase in radians, ``2 pi (t - TASC) / PB``.
+    velocity : float
+        ``2 pi A1 / PB`` if ``t`` is an arrival time: the delay is then part of
+        the equation for ``F``, and one iteration solves everything. 0 if ``t``
+        is the time of emission.
+    EPS1, EPS2 : float
+        Laplace-Lagrange parameters.
+    tolerance : float
+        Largest error allowed on ``F``, in radians.
+    max_iter : int
+        Cap on the number of iterations.
 
-    Returns
-    -------
-    tuple of float
-        ``(a1s, a1c, a2s, a2c, a3s, a3c)``.
+    Notes
+    -----
+    The solver is Newton's, with one sine and one cosine per iteration. The
+    function is increasing and its solution is known to lie within ``width`` of
+    the starting point, so any step that leaves the interval still allowed is
+    replaced by a bisection. That never happens for a normal orbit, and makes
+    the solver safe for the wild ones that a sampler can propose.
+
+    Each Newton step squares the error: after a step ``d``, what is left is
+    below ``curvature * d**2``. Stopping on that, rather than on ``d``, saves the
+    iteration that would only confirm the result.
     """
-    e1e1, e2e2, e1e2 = EPS1 * EPS1, EPS2 * EPS2, EPS1 * EPS2
-    return (
-        1.0 - (3.0 * e1e1 + 5.0 * e2e2) / 8.0,
-        e1e2 / 4.0,
-        EPS2 / 2.0,
-        -EPS1 / 2.0,
-        -3.0 * (e1e1 - e2e2) / 8.0,
-        -3.0 * e1e2 / 4.0,
-    )
+    h, k = EPS1, EPS2
+    e_squared = h * h + k * k
+    e = np.sqrt(e_squared)
+    root = np.sqrt(1.0 - e_squared)
+    b = 1.0 / (1.0 + root)
+    coeff_sin = 1.0 - b * k * k
+    coeff_cos = b * h * k
 
+    speed = np.abs(velocity)
+    # 10% wider than needed: the solution can sit exactly on the limit, and
+    # rounding must not push a good Newton step out of the interval.
+    width = 1.1 * (e + speed * (1.0 + 2.5 * e))
+    # Lower limit on the derivative, from the largest speed of approach.
+    slope = (1.0 - e) * (1.0 - speed * (1.0 + np.abs(k)) / root)
+    curvature = 0.5 * (e + speed) / slope if slope > 0 else np.inf
 
-@njit(fastmath=True)
-def _ell1_shape(sin_phase, cos_phase, a1s, a1c, a2s, a2c, a3s, a3c):
-    """Roemer delay divided by ``A1``, to second order, from one sine and cosine.
-
-    Multiple angles come from the identities ``sin 2x = 2 sin x cos x``,
-    ``cos 2x = 1 - 2 sin^2 x``, ``sin 3x = sin x (3 - 4 sin^2 x)`` and
-    ``cos 3x = cos x (4 cos^2 x - 3)``, which are exact.
-    """
-    ss = sin_phase * sin_phase
-    cc = cos_phase * cos_phase
-    return (
-        a1s * sin_phase
-        + a1c * cos_phase
-        + a2s * (2.0 * sin_phase * cos_phase)
-        + a2c * (1.0 - 2.0 * ss)
-        + a3s * (sin_phase * (3.0 - 4.0 * ss))
-        + a3c * (cos_phase * (4.0 * cc - 3.0))
-    )
+    low, high = target - width, target + width
+    F = target
+    for _ in range(max_iter):
+        s, c = np.sin(F), np.cos(F)
+        excess = F + h * c - k * s + velocity * (coeff_sin * s + coeff_cos * c + 0.5 * h) - target
+        if excess > 0:
+            high = F
+        else:
+            low = F
+        new = F - excess / (1.0 - h * s - k * c + velocity * (coeff_sin * c - coeff_cos * s))
+        if new < low or new > high:
+            F = 0.5 * (low + high)
+            error = high - low
+        else:
+            step = np.abs(new - F)
+            F = new
+            error = min(step, curvature * step * step)
+        if error <= tolerance:
+            break
+    return coeff_sin * np.sin(F) + coeff_cos * np.cos(F) + 0.5 * h
 
 
 def _ell1_deorbit(times, PB, A1, TASC, EPS1, EPS2, tolerance=1e-8, max_iter=MAX_DEORBIT_ITERATIONS):
-    """Iteratively remove ELL1 orbital delays from event times.
+    """Remove the delays of a Keplerian orbit from event times.
 
-    Solves ``t_emit = t_obs - delay(t_emit)`` by fixed-point iteration, with the
-    Roemer delay taken to **second order in eccentricity** -- see
-    :func:`_second_order_coefficients` for the expression and its provenance.
+    Solves ``t_emit + delay(t_emit) = t_obs`` with the exact delay of
+    :func:`_keplerian_shape`, in a single iteration for the position along the
+    orbit. ``tolerance`` is in seconds.
 
     The iteration count is capped so that no input can make this loop run
-    forever. Reaching the cap means the parameters are outside the invertible
-    region and the returned times are meaningless -- callers should screen with
-    :func:`orbit_is_invertible` first, which :func:`_calculate_phases` does.
-    That screen is derived from the first-order delay; the second-order terms
-    move the contraction bound by ``O(e**2)``, well inside the margin it already
-    leaves.
+    forever. Outside the invertible region the returned times are meaningless --
+    callers should screen with :func:`orbit_is_invertible` first, which
+    :func:`_calculate_phases` does.
     """
-    twopi = 2 * np.pi
-    omega = twopi / PB
+    omega = 2 * np.pi / PB
     out_times = np.empty_like(times)
-    a1s, a1c, a2s, a2c, a3s, a3c = _second_order_coefficients(EPS1, EPS2)
     for i in prange(times.size):
-        t = times[i] - TASC
-        # Circular first guess; the EPS terms are applied inside the loop, so
-        # the loop must run at least once or they are never applied at all.
-        out_times[i] = t - A1 * np.sin(omega * t)
-        # Seeding this to a plain 0 collided with a legitimate solution of
-        # exactly 0, reached whenever an event sits precisely at TASC. The
-        # comparison was then false on entry, the loop was skipped, and the
-        # returned value was missing the whole EPS1 cos(2 phi) term -- which is
-        # at its maximum right there. Offsetting guarantees one iteration.
-        old_out = out_times[i] + 2 * tolerance + 1.0
-        n_iter = 0
-        while np.abs(out_times[i] - old_out) > tolerance and n_iter < max_iter:
-            old_out = out_times[i]
-            phase = omega * out_times[i]
-            out_times[i] = t - A1 * _ell1_shape(
-                np.sin(phase), np.cos(phase), a1s, a1c, a2s, a2c, a3s, a3c
-            )
-            n_iter += 1
-        out_times[i] += TASC
+        # Subtracting the delay from the arrival time, rather than computing the
+        # emission time from F, makes the rounding of F harmless: it enters
+        # multiplied by A1 instead of by PB / (2 pi).
+        out_times[i] = times[i] - A1 * _keplerian_shape(
+            omega * (times[i] - TASC), omega * A1, EPS1, EPS2, np.abs(omega) * tolerance, max_iter
+        )
     return out_times
 
 
@@ -378,16 +345,18 @@ def simple_ell1_deorbit_numba(
     return kernel(times, PB, A1, TASC, EPS1, EPS2, tolerance, max_iter)
 
 
-def add_ell1_orbit_numba(times, PB, A1, TASC, EPS1, EPS2):
-    """Apply ELL1 orbital delays to times (forward model).
+@vectorize([(float64, float64, float64)])
+def _keplerian_shape_at_emission(phase, EPS1, EPS2):
+    """:func:`_keplerian_shape` for arrays of orbital phases at the time of emission."""
+    return _keplerian_shape(phase, 0.0, EPS1, EPS2, 1e-14, MAX_DEORBIT_ITERATIONS)
 
-    Second order in eccentricity; see :func:`_second_order_coefficients`.
+
+def add_ell1_orbit_numba(times, PB, A1, TASC, EPS1, EPS2):
+    """Apply the delays of a Keplerian orbit to times of emission (forward model).
+
+    Exact in eccentricity; see :func:`_keplerian_shape`.
     """
-    twopi = 2 * np.pi
-    omega = twopi / PB
-    phase = omega * (times - TASC)
-    coefficients = _second_order_coefficients(EPS1, EPS2)
-    return times + A1 * _ell1_shape(np.sin(phase), np.cos(phase), *coefficients)
+    return times + A1 * _keplerian_shape_at_emission(2 * np.pi / PB * (times - TASC), EPS1, EPS2)
 
 
 def _mjd_to_sec(mjd, mjdref):
@@ -528,14 +497,6 @@ def _calculate_absolute_phases(times_from_pepoch, parameters, tolerance=1e-8):
     orbital_phases = []
     pb = parameters["PB"]
 
-    if not orbit_is_invertible(pb, parameters["A1"], parameters["EPS1"], parameters["EPS2"]):
-        raise NonInvertibleOrbitError(
-            f"Orbital parameters imply a projected velocity of "
-            f"{np.abs(parameters['A1']) * 2 * np.pi / np.abs(pb):.4g} c "
-            f"(PB={pb!r} s, A1={parameters['A1']!r} lt-s): arrival time is not "
-            "invertible, so pulse phases are undefined here."
-        )
-
     for i in range(n_files):
         # The binary is global -- one PB, TASC, A1, EPS1, EPS2 -- but those
         # values are referenced to one epoch, and orbital derivatives carry
@@ -556,6 +517,14 @@ def _calculate_absolute_phases(times_from_pepoch, parameters, tolerance=1e-8):
         )
         eps1_i = parameters["EPS1"] + parameters.get(f"EPS1_offset_{i}", 0.0)
         eps2_i = parameters["EPS2"] + parameters.get(f"EPS2_offset_{i}", 0.0)
+
+        if not orbit_is_invertible(pb_i, a1_i, eps1_i, eps2_i):
+            raise NonInvertibleOrbitError(
+                f"Orbital parameters imply a projected velocity of "
+                f"{np.abs(a1_i) * 2 * np.pi / np.abs(pb_i):.4g} c and an eccentricity of "
+                f"{np.hypot(eps1_i, eps2_i):.4g} (PB={pb_i!r} s, A1={a1_i!r} lt-s): arrival "
+                "time is not invertible, so pulse phases are undefined here."
+            )
 
         tasc_raw = _mjd_to_sec(
             parameters["TASC"] + parameters.get(f"TASC_offset_{i}", 0.0),

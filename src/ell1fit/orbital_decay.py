@@ -34,9 +34,10 @@ from .orbital_decay_data import (
     prune_large_errors,
 )
 from .orbital_decay_model import (
+    EpochPosteriors,
     delta_tasc_model,
     derivative_scale,
-    log_likelihood_asymmetric_errors,
+    log_likelihood_epoch_posteriors,
     physical_from_beta,
 )
 from .orbital_decay_sampling import (
@@ -51,7 +52,7 @@ __all__ = ["fit_orbital_decay", "main"]
 
 
 def _assemble_data(epochs, ref_model):
-    """Build ``(x, y, yerrn, yerrp)`` from the epochs and a ``PBDOT = 0`` reference.
+    """Build ``(x, y, yerrn, yerrp, posteriors)`` from the epochs and a ``PBDOT = 0`` reference.
 
     ``y`` is each epoch's fitted TASC minus the *nearest* ascending-node time
     the reference model predicts (``ref_TASC + n*ref_PB`` for the integer
@@ -66,6 +67,11 @@ def _assemble_data(epochs, ref_model):
     the fitted offset and slope at ``x = 0`` are only the ``.par`` file's
     TASC and PB if ``x = 0`` *is* TASC. Measuring from the raw epoch, up to
     PB/2 away, biases the written PB by ``PBDOT`` times that distance.
+
+    ``posteriors`` is each epoch's TASC posterior (:class:`EpochPosteriors`),
+    the likelihood the fit uses; ``yerrn``/``yerrp`` only draw error bars and
+    drive the error-bar cuts. It is rebuilt from the percentiles every input
+    file carries, so one file with fewer percentiles coarsens all of them.
     """
     ref_tasc = float(ref_model.TASC.value)
     ref_pb = float(ref_model.PB.value)
@@ -79,12 +85,15 @@ def _assemble_data(epochs, ref_model):
         yerrn.append(epoch.tasc_err[0] * 86400.0)
         yerrp.append(epoch.tasc_err[1] * 86400.0)
 
-    return np.array(x), np.array(y), np.array(yerrn), np.array(yerrp)
+    common = sorted(set.intersection(*(set(e.tasc_percentiles) for e in epochs)))
+    offsets = [[e.tasc_percentiles[p] * 86400.0 for p in common] for e in epochs]
+    posteriors = EpochPosteriors(offsets, common)
+    return np.array(x), np.array(y), np.array(yerrn), np.array(yerrp), posteriors
 
 
-def _fit_model(order, x, y, yerrn, yerrp, baseline_days, labels, nlive, dlogz, seeds, outroot):
+def _fit_model(order, x, y, posteriors, baseline_days, labels, nlive, dlogz, seeds, outroot):
     def loglikelihood(beta):
-        return log_likelihood_asymmetric_errors(beta, x, y, yerrn, yerrp, baseline_days)
+        return log_likelihood_epoch_posteriors(beta, x, y, posteriors, baseline_days)
 
     bounds = default_bounds(y, order)
     result = run_seed_scatter(
@@ -306,7 +315,7 @@ def fit_orbital_decay(
     )
     ref_model = build_reference_model(epochs, reference_epoch=reference_epoch)
 
-    x, y, yerrn, yerrp = _assemble_data(epochs, ref_model)
+    x, y, yerrn, yerrp, posteriors = _assemble_data(epochs, ref_model)
     baseline_days = float(x.max() - x.min())
     pb0_days = float(ref_model.PB.value)
 
@@ -314,8 +323,7 @@ def fit_orbital_decay(
         1,
         x,
         y,
-        yerrn,
-        yerrp,
+        posteriors,
         baseline_days,
         ["b0", "b1"],
         nlive,
@@ -327,8 +335,7 @@ def fit_orbital_decay(
         2,
         x,
         y,
-        yerrn,
-        yerrp,
+        posteriors,
         baseline_days,
         ["b0", "b1", "b2"],
         nlive,
@@ -340,8 +347,7 @@ def fit_orbital_decay(
         3,
         x,
         y,
-        yerrn,
-        yerrp,
+        posteriors,
         baseline_days,
         ["b0", "b1", "b2", "b3"],
         nlive,

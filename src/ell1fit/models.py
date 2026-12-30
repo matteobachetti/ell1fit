@@ -24,6 +24,7 @@ describing the identical orbit.
 
 import copy
 import logging
+import re
 
 import numpy as np
 from pint.models import get_model
@@ -85,6 +86,11 @@ def _model_has_orbital_derivatives(model, names=ORBITAL_DERIVATIVES):
         if parameter is not None and parameter.value is not None and parameter.value != 0:
             return True
     return False
+
+
+def _float_or_zero(value):
+    """``float(value)``, or 0.0 for an optional parameter left unset (None)."""
+    return 0.0 if value is None else float(value)
 
 
 def _orbital_epoch_offsets(ref_model, pepoch):
@@ -167,7 +173,7 @@ def _orbital_epoch_offsets(ref_model, pepoch):
         propagation_model.A1DOT.value = 0.0
 
     has_offset_derivatives = _model_has_orbital_derivatives(ref_model, OFFSET_DERIVATIVES)
-    reference = {par: float(getattr(ref_model, par).value) for par in _OFFSET_PARAMETERS}
+    reference = {par: _float_or_zero(getattr(ref_model, par).value) for par in _OFFSET_PARAMETERS}
     offsets = []
 
     for epoch in pepoch:
@@ -188,7 +194,8 @@ def _orbital_epoch_offsets(ref_model, pepoch):
             continue
 
         offset = {
-            f"{par}_offset": (float(getattr(epoch_model, par).value) - reference[par]) * scale
+            f"{par}_offset": (_float_or_zero(getattr(epoch_model, par).value) - reference[par])
+            * scale
             for par, scale in _OFFSET_PARAMETERS.items()
         }
         offset["binary_dt"] = dt_seconds
@@ -259,6 +266,75 @@ def _build_parameters_from_models(model, ref_model, observation_length, ignore_u
     return parameters_with_unc, parameters
 
 
+def _value_or_zero(model, name, return_unc):
+    """``[value, uncertainty]`` of an optional parameter, ``[0.0, nan]`` if unset.
+
+    PINT gives an optional parameter the parfile omits (``PBDOT``, ``EPS1``,
+    ``EPS2``, ...) a value of None, or does not define it at all. Either way
+    it is read as zero, with no uncertainty.
+    """
+    parameter = getattr(model, name, None)
+    if parameter is None or parameter.value is None:
+        return [0.0, np.nan]
+    return [float(parameter.value), return_unc(parameter)]
+
+
+_SPIN_NAME_RE = re.compile(r"^F(\d+)$")
+
+
+def _add_missing_spin_derivatives(models, requested_parameter_names):
+    """Create, with value 0, the spin derivatives a fit asks for but a parfile lacks.
+
+    Requesting ``-P F0,F1,F2`` with a parfile that stops at ``F1`` used to fail
+    with "not in the timing model". A frequency derivative the parfile does
+    not mention is zero in that model, so it is added at zero -- along with any
+    lower-order term also missing, since PINT needs them contiguous -- and the
+    fit starts from there. Only bare names (``F2``) are considered; the
+    per-file names (``F2_3``) the pipeline builds later follow from these.
+
+    Parameters
+    ----------
+    models : list of :class:`pint.models.TimingModel`
+        Modified in place.
+    requested_parameter_names : iterable of str
+        The parameter tokens requested for the fit.
+
+    Returns
+    -------
+    list of str
+        The names added, over all models, in order (with repeats if several
+        models needed the same one).
+    """
+    indices = [
+        int(match.group(1))
+        for match in (_SPIN_NAME_RE.match(name) for name in requested_parameter_names)
+        if match
+    ]
+    if not indices:
+        return []
+    highest = max(indices)
+
+    added = []
+    for model in models:
+        present = 0
+        while hasattr(model, f"F{present + 1}"):
+            present += 1
+        if present >= highest:
+            continue
+        spindown = model.components["Spindown"]
+        for index in range(present + 1, highest + 1):
+            template = getattr(model, f"F{index - 1}")
+            parameter = template.new_param(index)
+            parameter.value = 0.0
+            parameter.frozen = False
+            spindown.add_param(parameter, setup=True)
+            added.append(f"F{index}")
+            logging.info(f"F{index} not in the parfile: added with value 0")
+        model.setup()
+        model.validate()
+    return added
+
+
 def _get_par_dict(
     model,
     ignore_uncertainties=False,
@@ -280,11 +356,12 @@ def _get_par_dict(
         "PB": [model.PB.value.astype(float) * 86400, return_unc(model.PB) * 86400],
         "TASC": [model.TASC.value.astype(float), return_unc(model.TASC)],
         "A1": [model.A1.value.astype(float), return_unc(model.A1)],
-        "EPS1": [model.EPS1.value.astype(float), return_unc(model.EPS1)],
-        "EPS2": [model.EPS2.value.astype(float), return_unc(model.EPS2)],
-        "PBDOT": [model.PBDOT.value.astype(float), return_unc(model.PBDOT)],
-        # Unlike PBDOT, A1DOT has no PINT default: a parfile that omits it
-        # leaves the value None, which reads as "no drift", i.e. zero.
+        # EPS1, EPS2 and PBDOT are optional in a parfile; one that omits them
+        # leaves the value None, which reads as zero (a circular, non-decaying
+        # orbit), as for A1DOT below.
+        "EPS1": _value_or_zero(model, "EPS1", return_unc),
+        "EPS2": _value_or_zero(model, "EPS2", return_unc),
+        "PBDOT": _value_or_zero(model, "PBDOT", return_unc),
         "A1DOT": [
             0.0 if model.A1DOT.value is None else float(model.A1DOT.value),
             np.nan if model.A1DOT.value is None else return_unc(model.A1DOT),

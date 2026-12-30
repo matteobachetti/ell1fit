@@ -9,8 +9,7 @@ Model scope
 -----------
 
 - **ELL1 only.** The model must define ``TASC``, not ``T0``; a model with ``T0``
-  is rejected at load. ELL1 is appropriate for nearly circular orbits, which is
-  what it exists for, but it is not a general Keplerian solver.
+  is rejected at load.
 - **Of the orbital derivatives, only** ``A1DOT`` **is fitted.** ``PBDOT``,
   ``EPS1DOT`` and ``EPS2DOT`` are honoured as *inputs*: PINT applies them when
   each model's binary epoch is aligned to its ``PEPOCH``, so a parfile value
@@ -21,26 +20,16 @@ Model scope
   likelihood evaluation and can be fitted, provided the files span more than
   one epoch — see :doc:`orbital_derivatives`. ``OMDOT`` and friends are not
   used at all.
-- **Small eccentricities only, and the limit is measured.** The Roemer delay is
-  expanded to second order in :math:`e`, so what remains scales as
-  :math:`e^3`. The residual phase error is
-
-  .. math::
-
-     \sigma_\Phi \approx 0.236\, e^3\, x\, F_0 \quad \text{cycles},
-
-  independent of :math:`\omega`. ``ell1fit`` compares that against the
-  precision the folded profiles imply and **warns** when it reaches a third of
-  it — for a typical 22 lt-s, 7.5 Hz system at 1e-3 cycles, that is
-  :math:`e \approx 0.03`; for a redback-like 10 lt-s, 200 Hz system,
-  :math:`e \approx 0.013`. Nothing is rejected: the residual lives in the
-  third harmonic of the orbit, orthogonal to every direction ELL1 can move in,
-  so exceeding the limit costs sensitivity rather than biasing the recovered
-  eccentricity — at :math:`e = 0.01` the bias on :math:`e` is 2.7e-5
-  *relative*. Above it, a full Keplerian model (BT, DD) is the right tool.
-
-  The check runs on the **input** parfile's eccentricity. A fit that starts
-  circular and wanders somewhere eccentric will not trigger it.
+- **At large eccentricity, PINT does not calculate the orbit that was fitted.**
+  The fit uses the exact Keplerian delay at any eccentricity below 1. The
+  parameter files it writes say ``BINARY ELL1``, which PINT calculates as a
+  series up to third order in :math:`e`. The difference in pulse phase is up to
+  :math:`0.65\,e^4 A_1 F_0` cycles, and ``ell1fit`` logs a warning when this
+  exceeds :math:`10^{-3}` — for a typical 22 light-second, 7.5 Hz system, above
+  :math:`e \approx 0.055`; for a 10 light-second, 200 Hz one, above
+  :math:`e \approx 0.03`. See :doc:`design`.
+- **The orbit is purely Keplerian.** Relativistic effects, such as the Shapiro
+  and Einstein delays, are not included.
 - **One binary, shared across all files.** Spin parameters are per file; orbital
   parameters are not. They are, however, *propagated* to each file's epoch when
   the parfile sets an orbital derivative, so a shared solution stays valid

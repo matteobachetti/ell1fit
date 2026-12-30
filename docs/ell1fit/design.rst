@@ -137,11 +137,18 @@ meaningless discrepancy.
 Superluminal orbits are rejected, not attempted
 ------------------------------------------------
 
-Deorbiting solves :math:`t_{\rm emit} = t_{\rm obs} - A_1 \sin(\omega
-t_{\rm emit})` by fixed-point iteration, which converges only while the map is a
-contraction — that is, while :math:`A_1\omega`, the projected orbital velocity
-in units of :math:`c`, stays below 1. Beyond it there is no fixed point and no
-inverse to find.
+Deorbiting means finding the time of emission of each photon from its time of
+arrival. This has a single answer only while photons arrive in the order they
+were emitted, that is, while the pulsar moves towards us more slowly than light.
+For an orbit with eccentricity :math:`e`, the largest speed of approach in units
+of :math:`c` is
+
+.. math::
+
+   \frac{2\pi A_1}{P_B}\,\frac{1 - \epsilon_2}{\sqrt{1 - e^2}}
+
+(for positive :math:`A_1`), and it has to stay below 1. A value of :math:`e` of 1
+or more is not a closed orbit, and is refused as well.
 
 An optimizer or sampler exploring freely *will* propose such positions, and a
 Gaussian prior cannot stop it: its log-density there is enormously negative but
@@ -190,9 +197,9 @@ The parameterisation is due to Lange et al. (2001), *MNRAS* **326**, 274; the
 implementation of record is tempo's `bnryell1.f
 <https://github.com/nanograv/tempo/blob/master/src/bnryell1.f>`_, whose header
 states the two definitions above and credits Wex (1998). PINT is a faithful
-port of it. What both actually compute — and what this package computes — is one
-order further, with the Wex–Zhu :math:`O(e^2)` block written out in
-:doc:`motivation`. See `Second order costs nothing`_ for why that is free.
+port of it. Both now add terms of higher order in :math:`e`. This package uses
+no expansion at all: see `The orbital delay is exact`_. The formula above is
+still what the exact delay becomes when :math:`e` is small.
 
 Note that the pairing is *asymmetric*: :math:`\epsilon_2` goes with
 :math:`\sin 2\Phi` and :math:`\epsilon_1` with :math:`-\cos 2\Phi`. Exchanging
@@ -233,71 +240,11 @@ that shares the model under test can only ever demonstrate self-consistency.**
 It catches implementation errors and is blind to convention errors.
 
 So the guard is a comparison against something neither implementation can
-influence: an exact Keplerian orbit, with Kepler's equation solved numerically
-and the delay evaluated as :math:`x\,(r/a)\sin(\omega + \nu)`. Because ELL1
-truncates at first order, the residual against an exact orbit must fall as
-:math:`e^2`; a mispairing leaves one that falls as :math:`e`. Measured:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 20 40 40
-
-   * - :math:`e`
-     - correct pairing
-     - exchanged pairing
-   * - 1e-4
-     - 9.0e-09
-     - 7.1e-05
-   * - 1e-3
-     - 9.0e-07
-     - 7.1e-04
-   * - 1e-2
-     - 9.0e-05
-     - 7.1e-03
-
-A hundredfold drop per decade against a tenfold one. ``test_ell1fit.py``
-asserts both the bound and the scaling exponent, over several values of
-:math:`\omega`, which is a statement no documentation can drift away from. With
-the :math:`O(e^2)` block included the same test demands a *thousandfold* drop,
-so it pins the pairing and the expansion order together.
-
-Second order costs nothing
---------------------------
-
-ELL1 is normally written to first order, and carrying the :math:`O(e^2)` block
-sounds like paying for accuracy nobody needs on a nearly circular orbit. It is
-the other way round: the second-order kernel is **faster** than the first-order
-one it replaced.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 40 30 30
-
-   * - deorbiting 200,000 events
-     - first order
-     - with :math:`O(e^2)`
-   * - :math:`e = 0`
-     - 2.18 ms
-     - 2.08 ms
-   * - :math:`e = 10^{-2}`
-     - 2.79 ms
-     - 2.49 ms
-
-The reason is that the deorbiting iteration is **transcendental-bound** — it is
-limited by ``sin``/``cos`` throughput, not by arithmetic. Written naively the
-second-order delay needs five transcendental calls per iteration
-(:math:`\sin\Phi`, :math:`\sin 2\Phi`, :math:`\cos 2\Phi`, :math:`\sin 3\Phi`,
-:math:`\cos 3\Phi`) against the first-order form's three. But collecting the
-whole expression into six harmonic coefficients
-(:func:`ell1fit.phase_utils._second_order_coefficients`) lets every multiple
-angle come from :math:`\sin\Phi` and :math:`\cos\Phi` through exact identities,
-so it needs **two**. The extra polynomial work costs less than the one trig call
-it saves.
-
-So there is no first-order option, and no flag. Carrying a second code path
-would have bought a slower, less accurate model. At :math:`e = 0` the kernel is
-bit-for-bit identical to the circular one, so nothing changes for the orbits
-this code is usually pointed at.
+influence: an exact Keplerian orbit from a textbook, with Kepler's equation
+solved numerically. ``test_exact_orbit.py`` requires agreement to
+:math:`10^{-9}` s for eccentricities up to 0.7 and several values of
+:math:`\omega`; exchanging the two parameters, or changing the sign of one, would
+fail it by many orders of magnitude.
 
 The cost of the old convention, for scale: at :math:`e = 0.005` the delay was
 wrong by 0.0035\ :math:`\,x`, which for ``A1`` = 22.2 lt-s and ``F0`` = 7.5 Hz
@@ -310,6 +257,109 @@ is 0.078 s, or 0.58 rotations.
    twice, and it puts ``eps1`` on ``sin(2*Phi)`` where PINT's own computing path
    puts ``eps2``. It is a stale comment on the inverse-timing expansion and
    contradicts the code beneath it; do not read the model out of it.
+
+The orbital delay is exact
+--------------------------
+
+ELL1 is an expansion for small eccentricities, but its *parameters* are not.
+Any Keplerian orbit can be described with ``TASC``, ``EPS1`` and ``EPS2``, and the
+delay can be calculated from them with no approximation. That is what ``ell1fit``
+does. In the past it used the expansion to second order in :math:`e`, whose error
+grows as :math:`e^3`.
+
+**The formula.** Let :math:`F` be the *eccentric anomaly* — the angle that gives
+the position of the pulsar on its ellipse — measured from the ascending node
+instead of periastron. With
+:math:`\Phi = 2\pi(t_{\rm emit} - T_{ASC})/P_B`, Kepler's equation and the delay
+are
+
+.. math::
+
+   \Phi &= F + \epsilon_1 \cos F - \epsilon_2 \sin F, \\
+   \frac{\Delta_R}{A_1} &= (1 - b\,\epsilon_2^2) \sin F
+        + b\,\epsilon_1 \epsilon_2 \cos F + \frac{\epsilon_1}{2},
+   \qquad b = \frac{1}{1 + \sqrt{1 - \epsilon_1^2 - \epsilon_2^2}}.
+
+Neither :math:`\omega` nor the time of periastron appears, so nothing goes wrong
+for a circular orbit, where they have no meaning: there :math:`F = \Phi` and the
+delay is :math:`A_1\sin\Phi`.
+
+This is not a new model. The position on the orbit is eq. 17 of Pál (2009), here
+projected on the line of sight. Yang et al. (2026) fit the same parameters with
+an exact delay, in a model they call ELL1R; they calculate it through
+:math:`e`, :math:`\omega` and the time of periastron.
+
+**The constant.** In the physical delay the last term is :math:`-\epsilon_1`, not
+:math:`+\epsilon_1/2`: the centre of an ellipse is not at its focus. ELL1 leaves
+out this constant, :math:`-\tfrac{3}{2}\epsilon_1`, because a constant delay
+cannot be measured: it only changes the pulse phase and, very slightly, the
+time from which the orbit is counted. We leave it out too, so ``TASC`` keeps the
+meaning it has in ELL1 and in PINT, and solutions fitted in the past remain
+comparable. It has to be remembered in only one case, the conversion to a model
+that uses periastron, such as DD:
+
+.. math::
+
+   T_0 = T_{ASC} + \frac{\omega}{2\pi} P_B + \frac{3}{2}\,\epsilon_1 A_1 .
+
+The last term is 5 ms for the orbit of M82 X-2 with :math:`\epsilon_1 = 1.5\times
+10^{-4}`.
+
+**The solution.** We know the time of arrival, not that of emission. Since
+:math:`t_{\rm emit} = t_{\rm obs} - \Delta_R`, putting the delay into Kepler's
+equation leaves one equation with one unknown, :math:`F`. It is solved with
+Newton's method, which needs one sine and one cosine per step. The solution is
+known to lie in a certain interval; if a step ever leaves it, the interval is
+divided in two instead, so that the wild orbits a sampler can propose are also
+solved correctly.
+
+**Precision and speed.** For 200,000 photons on the orbit of M82 X-2
+(:math:`A_1 = 22.2` light-seconds, :math:`F_0 = 0.73` Hz), on one core:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 21 21 21 21
+
+   * - :math:`e`
+     - second order: error (cycles)
+     - exact: error (cycles)
+     - second order: time (ms)
+     - exact: time (ms)
+   * - 0
+     - 0
+     - < 5e-11
+     - 23.9
+     - 20.5
+   * - 0.0016
+     - 4.5e-8
+     - < 5e-11
+     - 23.9
+     - 21
+   * - 0.01
+     - 1.1e-5
+     - < 5e-11
+     - 27.6
+     - 21.5
+   * - 0.1
+     - 0.011
+     - < 5e-11
+     - 29.6
+     - 27.5
+   * - 0.7
+     - 3.9
+     - < 5e-11
+     - 30.7
+     - 39.3
+
+The exact formula is not slower at the eccentricities found in practice, so there
+is no option to choose the old one.
+
+**The parameter file is a different matter.** ``ell1fit`` writes its results as a
+``BINARY ELL1`` model, and PINT calculates that model as a series up to third
+order in :math:`e`. The difference from the orbit that was fitted is up to
+:math:`0.65\,e^4 A_1` seconds. When it exceeds :math:`10^{-3}` cycles, the
+program logs a warning: the numbers in the file are right, but PINT will not
+calculate the same pulse phases from them.
 
 Orbital derivatives are propagated per epoch, not fitted
 --------------------------------------------------------

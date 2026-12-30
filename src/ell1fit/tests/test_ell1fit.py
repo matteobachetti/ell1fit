@@ -12,6 +12,7 @@ from ..phase_utils import add_circular_orbit_numba, add_ell1_orbit_numba
 from ..phase_utils import orbit_is_invertible
 from ..phase_utils import simple_circular_deorbit_numba, simple_ell1_deorbit_numba
 from ..results_io import safe_save
+from .test_exact_orbit import textbook_delay
 
 
 @pytest.mark.parametrize("A1", [1, 10, 40])
@@ -63,11 +64,11 @@ def test_safe_save():
 def test_deorbit_terminates_outside_the_invertible_region(A1):
     """Superluminal projected motion must not hang the deorbiting iteration.
 
-    The fixed-point map ``t -> t_obs - A1 sin(omega t)`` contracts only while
-    the projected orbital velocity ``A1 * omega`` is below c. Beyond it the map
-    has no fixed point, and before the iteration cap was added this loop ran
-    forever -- inside an njit(parallel=True) kernel, so not even interruptible.
-    An optimizer probing a wild trial position reaches this in practice.
+    Faster than light, one arrival time can correspond to several emission times
+    and no solver can be guaranteed to converge. Without a cap on the iterations
+    the loop could run forever -- inside an njit(parallel=True) kernel, so not
+    even interruptible. An optimizer probing a wild trial position gets here in
+    practice.
     """
     PB = 218849.0
     times = np.linspace(0, 60000, 200)
@@ -159,54 +160,44 @@ def test_posterior_rejects_non_invertible_orbits_as_impossible():
 def test_deorbit_is_correct_for_an_event_exactly_at_tasc():
     """An event sitting precisely at TASC must still get the EPS terms applied.
 
-    The iteration seeds its "previous value" and compares against it to decide
-    whether to keep going. With a plain sentinel of 0 that comparison was false
-    on entry for an event at exactly TASC -- where the first, circular-only
-    estimate is also exactly 0 -- so the loop was skipped and the returned time
-    was missing the whole EPS1 cos(2 phi) term. That term is at its maximum at
-    phi = 0, so the error was maximal precisely where it was silently ignored:
-    A1 * EPS1 / 2, here 1.7e-3 s, against a requested tolerance of 1e-8.
+    An older solver took its starting value, exactly 0 there, for a converged
+    solution, and the returned time missed the whole effect of the eccentricity:
+    A1 * EPS1 / 2, here 1.7e-3 s.
     """
-    PB, A1, TASC = 218849.0, 22.215, 0.0
+    PB, A1 = 218849.0, 22.215
     EPS1, EPS2 = 1.5e-4, -2.1e-4
-    omega = 2 * np.pi / PB
 
     times = np.array([0.0, 1.0, 100.0])
-    out = simple_ell1_deorbit_numba(times, PB, A1, TASC, EPS1, EPS2, 1e-8)
+    out = simple_ell1_deorbit_numba(times, PB, A1, 0.0, EPS1, EPS2, 1e-8)
 
     # The returned emission time must satisfy the defining equation.
-    te = out - TASC
-    phase = omega * te
-    reconstructed = te + A1 * _tempo_dre_over_x(phase, EPS1, EPS2)
-    residual = np.abs(reconstructed + TASC - times)
+    delay = textbook_delay(out, PB, A1, np.hypot(EPS1, EPS2), np.arctan2(EPS1, EPS2))
+    residual = np.abs(out + delay - times)
     assert np.all(residual < 1e-8), f"deorbit did not solve its own equation: {residual}"
 
-    # Specifically at TASC the solution is not zero: to leading order it is
-    # +A1 * EPS1 / 2 (the o(e^2) terms shift it by a further 0.02% here). The
-    # converged value sits ~0.06% below that, because the
-    # circular sin term is no longer exactly zero once the EPS terms have
-    # moved the solution off TASC -- hence the loose tolerance on a check whose
-    # point is the sign and the order of magnitude, not the last digit.
-    assert out[0] - TASC == pytest.approx(A1 * EPS1 / 2, rel=1e-2), (
+    # At TASC the delay is -A1 * EPS1 / 2 to leading order; the motion of the
+    # pulsar during that delay changes it by a further 0.06%.
+    assert out[0] == pytest.approx(A1 * EPS1 / 2, rel=1e-2), (
         "the EPS terms were never applied at TASC"
     )
 
 
-def test_deorbit_tolerance_actually_tightens_the_solution():
-    """A smaller tolerance must produce a demonstrably better solution.
+def test_deorbit_tolerance_is_respected():
+    """The error must stay below the tolerance, and the tolerance must matter.
 
-    While the loop was being skipped, the tolerance argument had no effect
-    whatsoever -- every value returned an identical, unconverged answer.
+    A loose tolerance has to leave a visible error, or the argument is being
+    ignored, as it once was; a tight one has to deliver what it promises.
     """
-    PB, A1, TASC = 218849.0, 22.215, 0.0
-    EPS1, EPS2 = 1.5e-4, -2.1e-4
-    times = np.linspace(0, 1e5, 2000)
+    PB, A1, EPS1, EPS2 = 218849.0, 22.215, 0.1, -0.2
+    emitted = np.linspace(0, 1e5, 2000)
+    arrived = add_ell1_orbit_numba(emitted, PB, A1, 0.0, EPS1, EPS2)
 
-    converged = simple_ell1_deorbit_numba(times, PB, A1, TASC, EPS1, EPS2, 1e-14)
-    loose = simple_ell1_deorbit_numba(times, PB, A1, TASC, EPS1, EPS2, 1e-6)
-    tight = simple_ell1_deorbit_numba(times, PB, A1, TASC, EPS1, EPS2, 1e-10)
-
-    assert np.max(np.abs(tight - converged)) < np.max(np.abs(loose - converged))
+    errors = {}
+    for tolerance in (1.0, 1e-4, 1e-8):
+        out = simple_ell1_deorbit_numba(arrived, PB, A1, 0.0, EPS1, EPS2, tolerance)
+        errors[tolerance] = np.max(np.abs(out - emitted))
+        assert errors[tolerance] < tolerance
+    assert errors[1.0] > 1e3 * errors[1e-8]
 
 
 class TestRayleighLimitations:
@@ -327,21 +318,6 @@ def test_absolute_phases_wrap_to_the_fitted_phases():
     assert np.allclose(orbit[0][:3], [0.0, 0.25, 0.5])
 
 
-def _kepler_delay_over_x(phi, e, om):
-    """Exact Keplerian Roemer delay divided by ``x``, ``TASC`` at the ascending node.
-
-    Solves ``M = E - e sin E`` by Newton iteration and evaluates
-    ``(r/a) sin(omega + nu) = sin(omega)(cos E - e)
-    + cos(omega) sqrt(1 - e^2) sin E``. No approximation in ``e``, and nothing
-    imported from the code under test.
-    """
-    M = phi - om
-    E = M.copy()
-    for _ in range(80):
-        E = E - (E - e * np.sin(E) - M) / (1 - e * np.cos(E))
-    return np.sin(om) * (np.cos(E) - e) + np.cos(om) * np.sqrt(1 - e**2) * np.sin(E)
-
-
 def test_pint_defines_eps1_as_e_sin_omega(tmp_path):
     """Pin the convention on PINT's side of the boundary too.
 
@@ -364,107 +340,6 @@ def test_pint_defines_eps1_as_e_sin_omega(tmp_path):
 
     assert float(model.ECC.value) == pytest.approx(np.hypot(eps1, eps2))
     assert float(model.OM.value) == pytest.approx(np.degrees(np.arctan2(eps1, eps2)))
-
-
-def _delay_over_x(kernel, times, PB, A1, eps1, eps2):
-    """Roemer delay divided by ``A1``, without the ``times + delay`` round trip.
-
-    Evaluating at ``times = 0`` with ``TASC = -t`` gives the same phase while
-    keeping the result small, so subtracting ``times`` back off does not throw
-    away twelve digits to cancellation. Measured through the round trip the
-    kernels agree with their reference to 6.5e-13; measured this way, 1e-15.
-    """
-    return kernel(np.zeros_like(times), PB, A1, -times, eps1, eps2) / A1
-
-
-def _tempo_dre_over_x(phi, eps1, eps2):
-    """``dre / x`` transcribed from tempo's ``bnryell1.f``, first and second order."""
-    return (np.sin(phi) - 0.5 * (eps1 * np.cos(2 * phi) - eps2 * np.sin(2 * phi))) + (-1 / 8.0) * (
-        -2 * eps1 * eps2 * np.cos(phi)
-        + 6 * eps1 * eps2 * np.cos(3 * phi)
-        + 3 * eps1 * eps1 * np.sin(phi)
-        + 5 * eps2 * eps2 * np.sin(phi)
-        + 3 * eps1 * eps1 * np.sin(3 * phi)
-        - 3 * eps2 * eps2 * np.sin(3 * phi)
-    )
-
-
-@pytest.mark.parametrize("e,om", [(1e-3, 1.1), (1e-2, 0.3), (0.1, 2.7)])
-def test_delay_matches_the_tempo_expression(e, om):
-    """The o(e^2) kernel must reproduce ``bnryell1.f``'s ``dre`` exactly.
-
-    The kernel evaluates the 2Phi and 3Phi harmonics from ``sin(Phi)`` and
-    ``cos(Phi)`` through multiple-angle identities, so this also checks that the
-    rearrangement is exact rather than merely close.
-    """
-    PB, A1 = 218849.0, 22.215
-    times = np.linspace(0, PB, 4001, endpoint=False)
-    phi = 2 * np.pi * times / PB
-    eps1, eps2 = e * np.sin(om), e * np.cos(om)
-
-    got = _delay_over_x(add_ell1_orbit_numba, times, PB, A1, eps1, eps2)
-    assert np.max(np.abs(got - _tempo_dre_over_x(phi, eps1, eps2))) < 1e-14
-
-
-@pytest.mark.parametrize("om", [0.0, 0.7, 2.5, -1.3])
-def test_ell1_delay_matches_an_exact_keplerian_orbit(om):
-    """The modelled delay must track an exact Keplerian orbit to third order.
-
-    This pins two things at once: that ``EPS1``/``EPS2`` pair onto the harmonics
-    the way tempo defines them -- mispairing them rotates the orbit by 90 degrees
-    in ``omega`` and leaves a residual falling only as ``e`` -- and that the
-    Wex--Zhu o(e^2) block is present, without which the residual falls as
-    ``e**2``. Measured at omega = 1.1: 6.7e-10, 6.7e-07, 6.8e-04 for
-    e = 1e-3, 1e-2, 1e-1.
-    """
-    PB, A1 = 218849.0, 22.215
-    times = np.linspace(0, PB, 4001, endpoint=False)
-    phi = 2 * np.pi * times / PB
-
-    residuals = {}
-    for e in (1e-3, 1e-2, 1e-1):
-        eps1, eps2 = e * np.sin(om), e * np.cos(om)
-        exact = _kepler_delay_over_x(phi, e, om)
-        got = _delay_over_x(add_ell1_orbit_numba, times, PB, A1, eps1, eps2)
-        residual = got - exact
-        residual -= residual.mean()
-        residuals[e] = np.max(np.abs(residual))
-
-        # Dropping the o(e^2) block leaves ~0.77 e^2, and mispairing the
-        # parameters leaves ~0.7 e; both exceed this bound at every e.
-        assert residuals[e] < 2 * e**3, (
-            f"omega={om}, e={e}: residual {residuals[e]:.3e} is not third order"
-        )
-
-    for smaller, larger in ((1e-3, 1e-2), (1e-2, 1e-1)):
-        ratio = residuals[larger] / residuals[smaller]
-        assert ratio == pytest.approx(1000, rel=0.2), (
-            f"omega={om}: residual scales as e^{np.log10(ratio):.2f}, not e^3"
-        )
-
-
-def test_ell1_reduces_to_a_circular_orbit():
-    """With no eccentricity the higher-order kernel must be exactly circular."""
-    PB, A1, TASC = 218849.0, 22.215, 56682.0
-    times = np.linspace(56682.0, 56684.6, 3000)
-
-    assert np.array_equal(
-        add_ell1_orbit_numba(times, PB, A1 / 86400, TASC, 0.0, 0.0),
-        add_circular_orbit_numba(times, PB, A1 / 86400, TASC),
-    )
-
-
-@pytest.mark.parametrize("e", [1e-3, 1e-2, 5e-2])
-def test_deorbit_inverts_its_forward_model_at_higher_eccentricity(e):
-    """The iterative inverse must undo the closed-form forward model."""
-    PB, A1, TASC, om = 218849.0, 22.215, 0.0, 0.3
-    times = np.linspace(0, PB, 2001, endpoint=False)
-    eps1, eps2 = e * np.sin(om), e * np.cos(om)
-
-    orbited = add_ell1_orbit_numba(times, PB, A1, TASC, eps1, eps2)
-    recovered = simple_ell1_deorbit_numba(orbited, PB, A1, TASC, eps1, eps2, tolerance=1e-12)
-
-    assert np.max(np.abs(recovered - times)) < 1e-9
 
 
 def test_unknown_fit_parameters_are_rejected():
@@ -686,6 +561,55 @@ def test_jax_posterior_follows_a1dot_like_the_numba_one(tmp_path):
         f"the log-posterior barely moved over the probed A1DOT range ({values}): "
         "this comparison would pass even if both paths ignored A1DOT"
     )
+
+
+@pytest.mark.parametrize("eccentricity,warns", [(2e-3, False), (0.03, False), (0.1, True)])
+def test_parfile_warns_when_pint_would_compute_another_orbit(tmp_path, caplog, eccentricity, warns):
+    """A parfile says BINARY ELL1, which PINT computes only to third order in e.
+
+    The fit itself is exact, so at large e the parfile no longer reproduces it,
+    and the user has to know. 7.5 Hz and 22.2 lt-s put the limit at e = 0.055.
+    """
+    from pint.models import get_model
+
+    from ..create_parfile import update_model
+
+    source = open(os.path.join(os.path.dirname(__file__), "data", "events0.par")).read()
+    for name, value in (("EPS1", 0.6), ("EPS2", 0.8)):
+        source = re.sub(rf"^{name}\s.*$", f"{name} {value * eccentricity}", source, flags=re.M)
+    parfile = tmp_path / "eccentric.par"
+    parfile.write_text(source)
+    model = get_model(str(parfile))
+
+    with caplog.at_level("WARNING"):
+        update_model(model, {"PEPOCH": model.PEPOCH.value}, include_info=False)
+    assert ("third order in eccentricity" in caplog.text) is warns
+
+
+@pytest.mark.parametrize("om", [0.3, 1.1])
+def test_quoted_error_of_pint_ell1_is_the_real_one(om):
+    """The error of PINT's ELL1 used for that warning must match PINT itself."""
+    import astropy.units as u
+    from astropy.constants import c
+    from pint.models.stand_alone_psr_binaries.ELL1_model import ELL1model
+
+    from ..create_parfile import pint_ell1_error
+
+    PB, A1, e = 218849.0, 22.215, 0.1
+    eps1, eps2 = e * np.sin(om), e * np.cos(om)
+    times = np.linspace(0, PB, 501)
+    ell1 = ELL1model()
+    ell1.update_input(
+        barycentric_toa=(56682 + times / 86400) * u.day,
+        PB=PB / 86400 * u.day,
+        TASC=56682 * u.day,
+        EPS1=eps1 * u.dimensionless_unscaled,
+        EPS2=eps2 * u.dimensionless_unscaled,
+        A1=A1 * u.s * c,
+    )
+    exact = times - simple_ell1_deorbit_numba(times, PB, A1, 0.0, eps1, eps2)
+    difference = np.ptp(ell1.binary_delay().to_value(u.s) - exact) / 2
+    assert difference == pytest.approx(pint_ell1_error(eps1, eps2, A1), rel=0.05)
 
 
 def _model_with_stale_start_stop(tmp_path):

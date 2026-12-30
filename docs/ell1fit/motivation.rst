@@ -39,18 +39,10 @@ which stay finite and uncorrelated as the orbit circularises. To first order in
 with :math:`x = A_1` the projected semi-major axis in light-seconds and
 :math:`P_B` the orbital period.
 
-``ell1fit`` computes one order further, adding the Wex–Zhu :math:`O(e^2)` block
-that tempo's ``bnryell1.f`` and PINT also use:
-
-.. math::
-
-   -\frac{x}{8} \Big[ &-2\epsilon_1\epsilon_2\cos\Phi
-                      + 6\epsilon_1\epsilon_2\cos 3\Phi \\
-                      &+ 3\epsilon_1^2\sin\Phi + 5\epsilon_2^2\sin\Phi \\
-                      &+ 3\epsilon_1^2\sin 3\Phi - 3\epsilon_2^2\sin 3\Phi \Big].
-
-That leaves a truncation error of order :math:`e^3` instead of :math:`e^2`, and
-it costs nothing — see :doc:`design`.
+This expression is only valid when :math:`e` is small. ``ell1fit`` keeps the
+parameters, which are well behaved, and replaces the expression with the exact
+delay of a Keplerian orbit, valid at any eccentricity. It is given in
+:doc:`design`.
 
 Why X-ray data need a different method
 --------------------------------------
@@ -123,4 +115,9 @@ References
   Continuous Gravitational Waves from Spinning Neutron Stars in Binary Systems*,
   ApJ 795, 75 — the photon-by-photon likelihood used here.
 - Lange, C. et al. (2001), MNRAS 326, 274 — the ELL1 timing model.
+- Pál, A. (2009), `arXiv:0904.0324 <https://arxiv.org/abs/0904.0324>`_ — the
+  solution of Kepler's problem in terms of :math:`e\sin\omega` and
+  :math:`e\cos\omega`.
+- Yang, Z. L. et al. (2026), `arXiv:2603.19750 <https://arxiv.org/abs/2603.19750>`_
+  — the ELL1R timing model: ELL1 parameters with an exact delay.
 - Foreman-Mackey, D. et al. (2013), PASP 125, 306 — ``emcee``, the sampler.

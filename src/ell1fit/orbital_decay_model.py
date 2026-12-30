@@ -54,7 +54,10 @@ import numpy as np
 __all__ = [
     "delta_tasc_model",
     "derivative_scale",
-    "log_likelihood_asymmetric_errors",
+    "END_SLOPE_LIMITS",
+    "EpochPosteriors",
+    "POSTERIOR_PERCENTILES",
+    "log_likelihood_epoch_posteriors",
     "physical_from_beta",
     "spurious_tasc_from_pbdot_mismatch",
 ]
@@ -148,21 +151,117 @@ def spurious_tasc_from_pbdot_mismatch(delta_pbdot, dt_days, pb0_days):
     return abs(delta_pbdot) * dt_days**2 / (2.0 * pb0_days) * 86400.0
 
 
-def log_likelihood_asymmetric_errors(beta, x, y, yerrn, yerrp, baseline_days):
-    """Split-normal log-likelihood: picks ``yerrn``/``yerrp`` per point by
-    which side of the model it falls on.
+#: Percentiles every ell1fit sampler writes for a fitted parameter. ``ell1decay``
+#: rebuilds each epoch's TASC posterior from those of them its input files carry.
+POSTERIOR_PERCENTILES = (1, 10, 16, 50, 84, 90, 99)
 
-    Moved from the downstream script this replaces, now calling
-    :func:`delta_tasc_model`. **Known limitation, deliberately not fixed
-    here**: this is missing the proper split-normal joint normalization
-    constant (``sqrt(2/pi) / (yerrn + yerrp)`` per point, not the symmetric
-    Gaussian's ``1/sqrt(2*pi*sigma**2)``), so it is not a properly normalized
-    likelihood -- every ``log Z`` (and hence every Bayes factor) this module
-    produces inherits that. Left as-is because fixing it changes every
-    evidence value this command has ever produced, and should be one
-    deliberate, separately-reviewed change, not bundled into this feature.
+#: Smallest and largest slope of the Gaussian score at the outermost percentiles,
+#: relative to its mean slope in the interval next to them. The tail is therefore
+#: between one and two times as wide as that interval alone suggests. Chosen on
+#: simulated posteriors (Gaussian, skewed, and Student t with 3 and 10 degrees of
+#: freedom): it predicts the density beyond the 99th percentile better than PCHIP's
+#: own slope, while the mean slope alone makes heavy tails far too thin.
+END_SLOPE_LIMITS = np.array([0.5, 1.0])
+
+
+class EpochPosteriors:
+    """Each epoch's TASC posterior, rebuilt from its stored percentiles.
+
+    The per-epoch ``ell1fit`` runs return a posterior on TASC, summarised by
+    percentiles, not a Gaussian measurement. With a TASC prior that is flat
+    over the orbit (``--ignore-uncertainties``, or no TASC uncertainty in the
+    starting ``.par``), that posterior is the epoch's likelihood as a function
+    of TASC, so the decay model's likelihood for one epoch is the posterior's
+    density at the TASC the model predicts.
+
+    Each percentile ``p`` is mapped to its Gaussian score ``z = Phi^-1(p)``;
+    ``z(offset)`` is interpolated with a monotone cubic (PCHIP) and continued
+    linearly beyond the outermost percentiles, so the tails are Gaussian, with
+    a width kept within :data:`END_SLOPE_LIMITS`. The
+    density is ``phi(z) dz/d(offset)``. It is normalised by construction,
+    smooth, reproduces every stored percentile exactly, and is exactly the
+    Gaussian when the percentiles are. Two half-Gaussians of widths
+    ``50-16`` and ``84-50`` would instead have a jump at the median and
+    ignore the tails' shape.
+
+    Parameters
+    ----------
+    offsets : array-like, shape (n_epochs, n_percentiles)
+        Each epoch's stored percentiles minus its median, in seconds,
+        strictly increasing along each row.
+    percentiles : sequence of float
+        The percentiles of the columns of ``offsets``.
+    """
+
+    def __init__(self, offsets, percentiles=POSTERIOR_PERCENTILES):
+        from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
+        from scipy.stats import norm
+
+        offsets = np.atleast_2d(np.asarray(offsets, dtype=float))
+        if np.any(np.diff(offsets, axis=1) <= 0):
+            raise ValueError("Each epoch's percentile offsets must increase strictly")
+        z = norm.ppf(np.asarray(percentiles, dtype=float) / 100)
+        splines = []
+        for row in offsets:
+            slopes = PchipInterpolator(row, z).derivative()(row)
+            # The end slopes set the widths of the tails. PCHIP extrapolates them
+            # from the last two intervals, so a small change of the outermost
+            # percentile can bring them to zero (a flat tail) or make them too
+            # steep. Limits relative to the end interval's mean slope avoid both.
+            secants = np.diff(z) / np.diff(row)
+            for end in (0, -1):
+                slopes[end] = np.clip(slopes[end], *(END_SLOPE_LIMITS * secants[end]))
+            splines.append(CubicHermiteSpline(row, z, slopes))
+        self.knots = offsets
+        self.z_ends = z[[0, -1]]
+        #: Polynomial coefficients per interval, highest power first:
+        #: shape (n_epochs, n_intervals, 4).
+        self.coeffs = np.stack([spl.c.T for spl in splines])
+        self.end_slopes = np.array(
+            [spl.derivative()(row[[0, -1]]) for spl, row in zip(splines, offsets)]
+        )
+
+    def _score_and_slope(self, r):
+        r = np.asarray(r, dtype=float)
+        lo, hi = self.knots[:, 0], self.knots[:, -1]
+        inside = np.clip(r, lo, hi)
+        interval = np.sum(inside[..., None] > self.knots[:, 1:-1], axis=-1)
+        epoch = np.arange(self.knots.shape[0])
+        t = inside - self.knots[epoch, interval]
+        c = self.coeffs[epoch, interval]
+        z = ((c[..., 0] * t + c[..., 1]) * t + c[..., 2]) * t + c[..., 3]
+        dz = (3 * c[..., 0] * t + 2 * c[..., 1]) * t + c[..., 2]
+        below, above = r < lo, r > hi
+        z = np.where(below, self.z_ends[0] + self.end_slopes[:, 0] * (r - lo), z)
+        z = np.where(above, self.z_ends[1] + self.end_slopes[:, 1] * (r - hi), z)
+        dz = np.where(below, self.end_slopes[:, 0], np.where(above, self.end_slopes[:, 1], dz))
+        return z, dz
+
+    def score(self, r):
+        """Gaussian score ``Phi^-1(CDF)`` of ``r`` under each epoch's posterior.
+
+        The generalisation of ``r / sigma`` to a non-Gaussian posterior: a
+        pull, whose squares sum to a chi-squared. ``r`` has shape
+        ``(..., n_epochs)``, in seconds from each epoch's median.
+        """
+        return self._score_and_slope(r)[0]
+
+    def logpdf(self, r):
+        """Log density of each epoch's posterior at ``r`` seconds from its median.
+
+        ``r`` has shape ``(..., n_epochs)``; the result has the same shape.
+        """
+        from scipy.stats import norm
+
+        z, dz = self._score_and_slope(r)
+        return norm.logpdf(z) + np.log(dz)
+
+
+def log_likelihood_epoch_posteriors(beta, x, y, posteriors, baseline_days):
+    """Sum over epochs of each epoch's TASC posterior density at the model's TASC.
+
+    ``y`` holds each epoch's median, so the offset at which its posterior is
+    evaluated is ``model - y``. See :class:`EpochPosteriors`.
     """
     model = delta_tasc_model(beta, x, baseline_days)
-    resid = y - model
-    sigma = np.where(resid > 0, yerrp, yerrn)
-    return float(np.sum(-0.5 * (resid / sigma) ** 2 - np.log(sigma * np.sqrt(2 * np.pi))))
+    return float(np.sum(posteriors.logpdf(model - y)))

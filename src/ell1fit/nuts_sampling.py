@@ -25,13 +25,12 @@ is checked against the original implementation rather than against itself.
 
 What is deliberately different
 ------------------------------
-**The deorbiting loop runs a fixed number of iterations.** The numba kernel
-iterates until successive estimates agree to ``tolerance`` (1e-8 s). A
-data-dependent trip count is not what a reverse-mode autodiff wants, and the
-loop does not need one: the map contracts by the projected orbital velocity in
-units of c, around 1e-3 for a real binary, so each pass gains three decimal
-digits and a dozen passes are far past where float64 stops changing. See
-:data:`DEORBIT_ITERATIONS`.
+**The deorbiting loop is not differentiated.** Reverse-mode autodiff cannot go
+through a loop whose length depends on the data, and does not need to: at the
+solution the derivative follows from the equation being solved (the implicit
+function theorem), which is what ``jax.lax.custom_root`` applies. The loop is
+therefore the same as in the numba kernel, and its cost is not paid again in the
+backward pass.
 
 **Hard prior bounds return ``-inf`` with a zero gradient.** A NUTS trajectory
 that steps outside a flat prior's support gets infinite energy and the step is
@@ -41,22 +40,6 @@ barrier and does not pretend to be.
 
 import numpy as np
 
-
-#: Fixed-point passes in the deorbiting iteration. The numba kernel stops on a
-#: 1e-8 s change instead, which is not a rule reverse-mode autodiff can follow.
-#:
-#: Six, because that is where float64 stops changing rather than where a
-#: tolerance is met. The circular first guess is wrong by ``A1 * e``, about
-#: 0.04 s here, and each pass multiplies that by the projected orbital velocity
-#: in units of c -- 6.4e-4 for this binary -- so three passes already reach
-#: 1e-11 s. Measured on P1, the log-posterior is **bitwise identical** at 6 and
-#: at 12 passes (105.02545962633513 both times) and first moves in the eleventh
-#: digit at 4. Six therefore buys a full safety factor over what is needed and
-#: still costs half of twelve: value and gradient together fall from 3351 us to
-#: 1713 us, against 575 us for one numba value evaluation. That halving is the
-#: whole reason this constant is not simply set large and forgotten -- the
-#: backward pass replays every iteration, so each one is paid twice.
-DEORBIT_ITERATIONS = 6
 
 #: Density floor before the logarithm, matching ``UniformCubicTemplate.loglike``.
 TEMPLATE_FLOOR = 1e-12
@@ -74,57 +57,72 @@ def enable_x64():
     jax.config.update("jax_enable_x64", True)
 
 
-def _second_order_coefficients(jnp, EPS1, EPS2):
-    """JAX twin of :func:`ell1fit.phase_utils._second_order_coefficients`."""
-    e1e1, e2e2, e1e2 = EPS1 * EPS1, EPS2 * EPS2, EPS1 * EPS2
-    return (
-        1.0 - (3.0 * e1e1 + 5.0 * e2e2) / 8.0,
-        e1e2 / 4.0,
-        EPS2 / 2.0,
-        -EPS1 / 2.0,
-        -3.0 * (e1e1 - e2e2) / 8.0,
-        -3.0 * e1e2 / 4.0,
-    )
-
-
-def _ell1_shape(sin_phase, cos_phase, a1s, a1c, a2s, a2c, a3s, a3c):
-    """JAX twin of :func:`ell1fit.phase_utils._ell1_shape`.
-
-    Written with the same multiple-angle identities and in the same order, so
-    that any disagreement between the two implementations is a difference in
-    floating-point association rather than in the expression itself.
-    """
-    ss = sin_phase * sin_phase
-    cc = cos_phase * cos_phase
-    return (
-        a1s * sin_phase
-        + a1c * cos_phase
-        + a2s * (2.0 * sin_phase * cos_phase)
-        + a2c * (1.0 - 2.0 * ss)
-        + a3s * (sin_phase * (3.0 - 4.0 * ss))
-        + a3c * (cos_phase * (4.0 * cc - 3.0))
-    )
+def _orbit_is_invertible(jnp, pb, a1, eps1, eps2):
+    """JAX twin of :func:`ell1fit.phase_utils.orbit_is_invertible`."""
+    e_squared = eps1 * eps1 + eps2 * eps2
+    velocity_over_c = jnp.abs(a1) * 2 * jnp.pi / jnp.abs(pb)
+    limit = jnp.sqrt(jnp.where(e_squared < 1, 1 - e_squared, 0.0))
+    # e < 1 needs its own check: with |eps2| > 1 the left side can be negative,
+    # and so below a limit of 0.
+    return (e_squared < 1) & (velocity_over_c * (1 - jnp.sign(a1) * eps2) < limit)
 
 
 def _deorbit(jnp, lax, times, pb, a1, tasc, eps1, eps2):
-    """Remove ELL1 orbital delays by a fixed number of fixed-point passes.
+    """Remove the delays of an exact Keplerian orbit from event times.
 
-    Mirrors :func:`ell1fit.phase_utils._ell1_deorbit`: the same circular first
-    guess, then the same second-order update. The only change is the stopping
-    rule -- see :data:`DEORBIT_ITERATIONS`.
+    JAX twin of :func:`ell1fit.phase_utils._ell1_deorbit`: the same equation for
+    the position ``F`` along the orbit, and the same Newton iteration guarded by
+    a bisection. See :func:`ell1fit.phase_utils._keplerian_shape` for the
+    formulas. ``eps1`` and ``eps2`` must describe an ellipse, ``e < 1``.
     """
+    from .phase_utils import MAX_DEORBIT_ITERATIONS
+
     omega = 2.0 * jnp.pi / pb
-    t = times - tasc
-    coefficients = _second_order_coefficients(jnp, eps1, eps2)
+    velocity = omega * a1
+    target = omega * (times - tasc)
+    b = 1.0 / (1.0 + jnp.sqrt(1.0 - eps1 * eps1 - eps2 * eps2))
+    coeff_sin, coeff_cos = 1.0 - b * eps2 * eps2, b * eps1 * eps2
 
-    def body(_, out):
-        phase = omega * out
-        return t - a1 * _ell1_shape(jnp.sin(phase), jnp.cos(phase), *coefficients)
+    def shape(F):
+        return coeff_sin * jnp.sin(F) + coeff_cos * jnp.cos(F) + 0.5 * eps1
 
-    # The circular first guess, identical to the numba kernel's.
-    out = t - a1 * jnp.sin(omega * t)
-    out = lax.fori_loop(0, DEORBIT_ITERATIONS, body, out)
-    return out + tasc
+    def excess(F):
+        return F + eps1 * jnp.cos(F) - eps2 * jnp.sin(F) + velocity * shape(F) - target
+
+    def slope(F):
+        s, c = jnp.sin(F), jnp.cos(F)
+        return 1.0 - eps1 * s - eps2 * c + velocity * (coeff_sin * c - coeff_cos * s)
+
+    def solve(func, start):
+        # sqrt has no derivative at 0, but nothing in here is differentiated.
+        e = jnp.sqrt(eps1 * eps1 + eps2 * eps2)
+        width = 1.1 * (e + jnp.abs(velocity) * (1.0 + 2.5 * e))
+
+        def unfinished(state):
+            _, _, _, step, n_iter = state
+            return jnp.any(jnp.abs(step) > 1e-10) & (n_iter < MAX_DEORBIT_ITERATIONS)
+
+        def body(state):
+            F, low, high, _, n_iter = state
+            value = func(F)
+            low, high = jnp.where(value > 0, low, F), jnp.where(value > 0, F, high)
+            new = F - value / slope(F)
+            outside = ~((new >= low) & (new <= high))
+            new = jnp.where(outside, 0.5 * (low + high), new)
+            step = jnp.where(outside, high - low, new - F)
+            return new, low, high, step, n_iter + 1
+
+        state = (start, start - width, start + width, jnp.ones_like(start), 0)
+        return lax.while_loop(unfinished, body, state)[0]
+
+    F = lax.custom_root(
+        excess,
+        lax.stop_gradient(target),
+        solve,
+        # Every photon has its own equation, so the linear problem is a division.
+        lambda linear, y: y / linear(jnp.ones_like(y)),
+    )
+    return times - a1 * shape(F)
 
 
 def _fast_phase(jnp, times, frequency_derivatives):
@@ -351,6 +349,7 @@ def build_jax_logpost(observations, setup, jit=True):
         a1dot = physical("A1DOT", position) if "A1DOT" in parameters else 0.0
 
         loglike = 0.0
+        invertible = True
         for i in range(n_files):
             pb_i = pb + parameters.get(f"PB_offset_{i}", 0.0)
             a1_i = (
@@ -360,6 +359,14 @@ def build_jax_logpost(observations, setup, jit=True):
             )
             eps1_i = eps1 + parameters.get(f"EPS1_offset_{i}", 0.0)
             eps2_i = eps2 + parameters.get(f"EPS2_offset_{i}", 0.0)
+
+            # The same screen ``_calculate_phases`` applies, which raises there
+            # and is turned into -inf by ``func_to_maximize``. A refused orbit is
+            # replaced by none at all, because a NaN computed here would survive
+            # in the gradient even though its value is discarded below.
+            valid = _orbit_is_invertible(jnp, pb_i, a1_i, eps1_i, eps2_i)
+            invertible = invertible & valid
+            a1_i, eps1_i, eps2_i = (jnp.where(valid, v, 0.0) for v in (a1_i, eps1_i, eps2_i))
 
             tasc_raw = (
                 tasc + parameters.get(f"TASC_offset_{i}", 0.0) - parameters[f"PEPOCH_{i}"]
@@ -391,12 +398,6 @@ def build_jax_logpost(observations, setup, jit=True):
                 n_intervals,
                 None if weights is None else weights[i],
             )
-
-        # The same screen ``_calculate_phases`` applies, which raises there and
-        # is turned into -inf by ``func_to_maximize``. Expressed on the global
-        # orbital values, as it is there.
-        velocity_over_c = jnp.abs(a1) * 2 * jnp.pi / jnp.abs(pb)
-        invertible = velocity_over_c * (1.0 + jnp.abs(eps1) + jnp.abs(eps2)) < 1.0
 
         return jnp.where(
             jnp.isinf(logprior), logprior, jnp.where(invertible, loglike + logprior, -jnp.inf)

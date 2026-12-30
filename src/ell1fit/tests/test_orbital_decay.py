@@ -16,6 +16,7 @@ import os
 import numpy as np
 import pytest
 from astropy.table import Table
+from scipy.stats import norm
 
 pytest.importorskip("dynesty")
 
@@ -33,9 +34,11 @@ from ..orbital_decay_data import (
     read_result_table,
 )
 from ..orbital_decay_model import (
+    POSTERIOR_PERCENTILES,
+    EpochPosteriors,
     delta_tasc_model,
     derivative_scale,
-    log_likelihood_asymmetric_errors,
+    log_likelihood_epoch_posteriors,
     physical_from_beta,
 )
 from ..orbital_decay_sampling import (
@@ -70,9 +73,17 @@ def _synthetic_dataset(beta_true, baseline_days, n_points=25, noise_sec=5.0, see
     return x, y, yerrn, yerrp
 
 
+def _gaussian_posteriors(sigma):
+    """Epoch posteriors whose stored percentiles are those of Gaussians of width ``sigma``."""
+    z = norm.ppf(np.array(POSTERIOR_PERCENTILES) / 100)
+    return EpochPosteriors(np.outer(sigma, z))
+
+
 def _fit(order, x, y, yerrn, yerrp, baseline_days, labels):
+    posteriors = _gaussian_posteriors(yerrn)
+
     def loglikelihood(beta):
-        return log_likelihood_asymmetric_errors(beta, x, y, yerrn, yerrp, baseline_days)
+        return log_likelihood_epoch_posteriors(beta, x, y, posteriors, baseline_days)
 
     bounds = default_bounds(y, order)
     return run_seed_scatter(loglikelihood, bounds, labels, n_seeds=N_SEEDS, nlive=NLIVE, dlogz=0.3)
@@ -140,6 +151,71 @@ def pbddot_case():
         "m0": m0,
         "m1": m1,
     }
+
+
+def _skewed_offsets():
+    """Stored-percentile offsets of a skewed posterior, and of one whose steep middle
+    makes a plain PCHIP end slope zero (an infinitely thin tail)."""
+    from scipy.stats import skewnorm
+
+    skewed = skewnorm(5.0, scale=30.0).ppf(np.array(POSTERIOR_PERCENTILES) / 100)
+    steep = np.array([-100.0, -20.0, -19.5, 0.0, 19.5, 20.0, 100.0])
+    return np.vstack([skewed - skewed[3], steep])
+
+
+def test_epoch_posterior_integrates_to_one_and_reproduces_its_percentiles():
+    """The rebuilt TASC posterior must be a normalised density with a finite log
+    everywhere, holding exactly the stored fraction of probability below each percentile."""
+    from scipy.integrate import quad
+
+    offsets = _skewed_offsets()
+    posteriors = EpochPosteriors(offsets)
+    for i, row in enumerate(offsets):
+
+        def pdf(r, i=i):
+            return np.exp(posteriors.logpdf(np.full(len(offsets), r))[i])
+
+        edges = np.concatenate([[-np.inf], row, [np.inf]])
+        mass = np.cumsum([quad(pdf, a, b)[0] for a, b in zip(edges[:-1], edges[1:])])
+        assert mass[-1] == pytest.approx(1.0, abs=1e-9)
+        assert mass[:-1] == pytest.approx(np.array(POSTERIOR_PERCENTILES) / 100, abs=1e-9)
+        wide = np.linspace(row[0] - 1000.0, row[-1] + 1000.0, 1001)
+        assert np.all(
+            np.isfinite(posteriors.logpdf(np.full((wide.size, len(offsets)), wide[:, None])))
+        )
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_epoch_posterior_tail_does_not_hinge_on_the_last_percentile(side):
+    """The likelihood far from an epoch must change smoothly with its outermost percentile.
+    A plain PCHIP end slope can be arbitrarily close to zero, which makes the tail flat."""
+    gaussian = 10.0 * norm.ppf(np.array(POSTERIOR_PERCENTILES) / 100)
+    last = np.arange(20.0, 45.0, 0.2)
+    offsets = np.tile(gaussian, (last.size, 1))
+    if side > 0:
+        offsets[:, -1] = last
+    else:
+        offsets[:, 0] = -last
+    posteriors = EpochPosteriors(offsets)
+
+    # From 30 s (sigma is 10 s) the tail is heavy, and 0.2 s must not matter
+    far = posteriors.logpdf(np.full(last.size, side * 100.0))
+    assert np.max(np.abs(np.diff(far[last > 30]))) < 1.0
+
+    # The tail is at most twice as wide as the interval next to it, and never narrower
+    interval_width = (last - gaussian[-2]) / (norm.ppf(0.99) - norm.ppf(0.90))
+    ratio = 1 / posteriors.end_slopes[:, 0 if side < 0 else 1] / interval_width
+    assert np.all((ratio > 1 - 1e-9) & (ratio < 2 + 1e-9))
+
+
+def test_epoch_posterior_is_exactly_gaussian_when_its_percentiles_are():
+    """Gaussian percentiles must give back the Gaussian itself, tails included, so the
+    likelihood reduces to the usual chi-squared one for symmetric errors."""
+    sigma = np.array([5.0, 40.0])
+    posteriors = _gaussian_posteriors(sigma)
+    for r in (-300.0, -7.0, 0.0, 3.0, 55.0, 400.0):
+        assert posteriors.logpdf(np.full(2, r)) == pytest.approx(norm.logpdf(r, scale=sigma))
+        assert posteriors.score(np.full(2, r)) == pytest.approx(r / sigma)
 
 
 @pytest.mark.slow
@@ -275,10 +351,10 @@ def test_laplace_cross_check_agrees_with_seed_scatter(null_case):
     m0 = null_case["m0"]
     baseline_days = null_case["baseline_days"]
     x, y = null_case["x"], null_case["y"]
-    yerrn = yerrp = np.full_like(x, 5.0)
+    posteriors = _gaussian_posteriors(np.full_like(x, 5.0))
 
     def loglikelihood(beta):
-        return log_likelihood_asymmetric_errors(beta, x, y, yerrn, yerrp, baseline_days)
+        return log_likelihood_epoch_posteriors(beta, x, y, posteriors, baseline_days)
 
     laplace = laplace_cross_check(loglikelihood, m0["bounds"], m0["map_position"])
     assert abs(laplace - m0["log_evidence"]) < 5.0
@@ -402,10 +478,9 @@ def _write_ecsv(
     columns["dTASC_mean"] = [0.0]
     columns["dTASC_factor"] = [1.0]
     for p in _TASC_PERCENTILE_COLUMNS:
-        # 16/50/84 spread of tasc_spread_days either side of the mean, in
-        # "mean units" (factor=1 here, so this is directly in days).
-        spread = {"16": -tasc_spread_days, "50": 0.0, "84": tasc_spread_days}.get(p, 0.0)
-        columns[f"dTASC_{p}"] = [spread]
+        # Gaussian percentiles, scaled so that 16/84 sit exactly tasc_spread_days
+        # either side of the mean, in "mean units" (factor=1 here, so days).
+        columns[f"dTASC_{p}"] = [tasc_spread_days * float(norm.ppf(int(p) / 100) / norm.ppf(0.84))]
 
     for name in missing:
         columns.pop(name, None)

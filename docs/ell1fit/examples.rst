@@ -46,6 +46,11 @@ Turning a fit back into an ephemeris::
 
     ell1par campaign_A1_F0_PB_TASC_results.ecsv -p obs1.par
 
+Every fitted parameter is written to the new file, even if ``obs1.par`` did not
+have it: for example a frequency derivative, or ``TZRMJD``, the time at which the
+pulse phase is zero. ``TZRMJD`` is always written as a time at the solar system
+barycenter.
+
 Generating data with a known answer
 -----------------------------------
 

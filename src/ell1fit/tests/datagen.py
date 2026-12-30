@@ -57,10 +57,7 @@ class InjectedSolution:
         detection rather than a marginal one. The default fixture reaches
         ``sigma(EPS) = 1.45e-4``, which makes this a **12.5 sigma** measurement
         where the previous ``e = 2.6e-4`` was 1.8 sigma -- too weak for anything
-        to tell a correct eccentricity model from a broken one. It is still an
-        order of magnitude inside the range where the second-order expansion is
-        faithful: the truncation error here is 3e-7 cycles, against a limit of
-        ``e = 2.9e-2`` at 1e-3 cycles.
+        to tell a correct eccentricity model from a broken one.
     PBDOT : float
         Rate of change of the orbital period, dimensionless (s/s). Zero by
         default, in which case every quantity below reduces exactly to its
@@ -72,14 +69,6 @@ class InjectedSolution:
         in force at that epoch's ``TASC`` alias, so a fit that ignores the
         drift sees a different ``A1`` at each epoch, which is exactly the
         signal ``A1DOT`` is measured from.
-    exact_kepler : bool
-        Generate arrival times from an *exact* Keplerian orbit rather than from
-        the ELL1 first-order expansion. ``EPS1``/``EPS2`` still define the
-        truth, by way of ``e`` and ``omega``; what changes is that the orbit is
-        no longer truncated. This is the Blandford-Teukolsky description that
-        ELL1 approximates, and fitting data generated this way is the only test
-        here that can see the truncation at all -- see
-        :func:`kepler_orbital_delay`.
     pepoch_ref : float
         Reference epoch (MJD) at which ``F0``/``F1`` are defined.
     """
@@ -93,7 +82,6 @@ class InjectedSolution:
     EPS2: float = -1.6e-3
     PBDOT: float = 0.0
     A1DOT: float = 0.0
-    exact_kepler: bool = False
     pepoch_ref: float = 56682.0
 
     @property
@@ -164,10 +152,24 @@ class InjectedSolution:
 
 
 def orbital_delay(t_from_tasc_sec, solution, pb_sec=None, a1=None):
-    """Roemer delay of the ELL1 model, in seconds, to second order in e.
+    """Roemer delay of an exact Keplerian orbit, in seconds.
 
     This is the *forward* model: given a time in the pulsar frame, it returns
     the delay to add to obtain the observed arrival time.
+
+    It is written the textbook way, with the eccentricity ``e``, the longitude
+    of periastron ``omega`` and the eccentric anomaly ``E``, where the package
+    uses only ``EPS1`` and ``EPS2``: the two share neither formulas nor code.
+    Kepler's equation ``M = E - e sin(E)`` is solved by Newton iteration, with
+    ``M = Phi - omega`` because the mean anomaly ``M`` is measured from
+    periastron and the ELL1 phase ``Phi`` from the ascending node. Then::
+
+        delay = A1 * [sin(omega) (cos E - e)
+                      + cos(omega) sqrt(1 - e^2) sin E
+                      + 3/2 e sin(omega)]
+
+    The last term is a constant that ELL1 leaves out of the physical delay.
+    Including it keeps ``TASC`` and the pulse phases on the ELL1 convention.
 
     Parameters
     ----------
@@ -175,80 +177,16 @@ def orbital_delay(t_from_tasc_sec, solution, pb_sec=None, a1=None):
         Pulsar-frame time measured from ``TASC``, in seconds.
     solution : InjectedSolution
         The injected truth.
-    a1 : float or None, optional
-        Projected semi-major axis in force at that ``TASC``, in light-seconds.
-        Defaults to the reference value; supplying the epoch-local one is what
-        makes a nonzero ``A1DOT`` come out right.
     pb_sec : float or None, optional
         Orbital period in force at that ``TASC``. Defaults to the reference
         period. Supplying the epoch-local one is what makes a nonzero
         ``PBDOT`` come out right: measured from the nearest ascending node,
         the neglected quadratic term is under ``1e-10`` orbits across an
         observation, so the local period *is* the exact model there.
-
-    Returns
-    -------
-    np.ndarray
-        Delay in seconds.
-    """
-    if pb_sec is None:
-        pb_sec = solution.PB_sec
-    if a1 is None:
-        a1 = solution.A1
-    phase = 2 * np.pi * t_from_tasc_sec / pb_sec
-    # tempo's bnryell1.f `dre`, with EPS1 = e sin(omega), EPS2 = e cos(omega):
-    # first order plus the Wex-Zhu o(e^2) block, matching the order the package
-    # computes. Written out as published rather than copied from phase_utils --
-    # the package once paired these terms the other way round, and a generator
-    # that shared the mistake confirmed it instead of catching it. Note this is
-    # the literal harmonic form, where phase_utils folds the same expression
-    # into six coefficients so it needs only one sine and one cosine.
-    e1, e2 = solution.EPS1, solution.EPS2
-    return a1 * (
-        np.sin(phase)
-        - 0.5 * (e1 * np.cos(2 * phase) - e2 * np.sin(2 * phase))
-        - (1 / 8)
-        * (
-            -2 * e1 * e2 * np.cos(phase)
-            + 6 * e1 * e2 * np.cos(3 * phase)
-            + 3 * e1 * e1 * np.sin(phase)
-            + 5 * e2 * e2 * np.sin(phase)
-            + 3 * e1 * e1 * np.sin(3 * phase)
-            - 3 * e2 * e2 * np.sin(3 * phase)
-        )
-    )
-
-
-def kepler_orbital_delay(t_from_tasc_sec, solution, pb_sec=None, a1=None):
-    """Roemer delay of an *exact* Keplerian orbit, in seconds.
-
-    ELL1 is a first-order expansion of this. Generating events from the exact
-    orbit and fitting them with ELL1 is therefore the only way to see the
-    truncation error, and the only way to check that ``EPS1``/``EPS2`` come back
-    at ``e sin(omega)`` and ``e cos(omega)`` rather than at whatever the
-    expansion happens to be self-consistent with.
-
-    Kepler's equation ``M = E - e sin(E)`` is solved by Newton iteration, and
-    the projected separation follows from the standard relations
-    ``r cos(nu) = a (cos E - e)`` and ``r sin(nu) = a sqrt(1 - e^2) sin E``::
-
-        delay = A1 * [sin(omega) (cos E - e)
-                      + cos(omega) sqrt(1 - e^2) sin E]
-
-    The mean anomaly is measured from periastron while the ELL1 phase is
-    measured from the ascending node, so ``M = Phi - omega``; PINT states the
-    same relation as ``ELL1_T0 = TASC + PB/(2 pi) arctan(eps1/eps2)``.
-
-    At ``e = 0`` this reduces to ``A1 sin(Phi)`` identically.
-
-    Parameters
-    ----------
-    t_from_tasc_sec : np.ndarray
-        Pulsar-frame time measured from ``TASC``, in seconds.
-    solution : InjectedSolution
-        The injected truth.
-    pb_sec : float or None, optional
-        Orbital period in force at that ``TASC``. See :func:`orbital_delay`.
+    a1 : float or None, optional
+        Projected semi-major axis in force at that ``TASC``, in light-seconds.
+        Defaults to the reference value; supplying the epoch-local one is what
+        makes a nonzero ``A1DOT`` come out right.
 
     Returns
     -------
@@ -276,6 +214,7 @@ def kepler_orbital_delay(t_from_tasc_sec, solution, pb_sec=None, a1=None):
     return a1 * (
         np.sin(om) * (np.cos(eccentric_anomaly) - e)
         + np.cos(om) * np.sqrt(1 - e**2) * np.sin(eccentric_anomaly)
+        + 1.5 * e * np.sin(om)
     )
 
 
@@ -412,8 +351,7 @@ def generate_epoch(
         energy = energy[keep]
 
         # Forward orbital model: pulsar frame -> observed arrival time.
-        delay = kepler_orbital_delay if solution.exact_kepler else orbital_delay
-        t_obs = t_pulsar + delay(t_pulsar - tasc_sec, solution, pb_sec=pb_sec, a1=a1)
+        t_obs = t_pulsar + orbital_delay(t_pulsar - tasc_sec, solution, pb_sec=pb_sec, a1=a1)
 
         in_gti = _in_gtis(t_obs, gtis)
         accepted["t"].append(t_obs[in_gti])
