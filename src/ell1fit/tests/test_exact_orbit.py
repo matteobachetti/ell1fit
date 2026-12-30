@@ -204,3 +204,21 @@ def test_jax_copy_has_the_same_values_and_right_derivatives(eps):
         differences = (compiled(values + shift) - compiled(values - shift)) / (2 * step)
         scale = np.max(np.abs(differences))
         assert np.max(np.abs(gradient[:, k] - differences)) < 1e-5 * scale
+
+
+def test_jax_copy_refuses_the_same_orbits():
+    """The JAX validity check must agree with the compiled one, also for the impossible
+    orbits (e >= 1), which would otherwise give NaN instead of zero probability."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from ..nuts_sampling import _orbit_is_invertible, enable_x64
+
+    enable_x64()
+    eps = np.array([-1.5, -1.01, -1.0, -0.7, -0.3, 0.0, 0.3, 0.7, 1.0, 1.01, 1.5])
+    # The last two orbits are too fast for some of the allowed eccentricities
+    a1 = np.array([A1, 0.3 * PB / (2 * np.pi), 0.9 * PB / (2 * np.pi)])
+    a1, eps1, eps2 = (g.ravel() for g in np.meshgrid(np.r_[a1, -a1], eps, eps))
+
+    compiled = np.array([orbit_is_invertible(PB, *orbit) for orbit in zip(a1, eps1, eps2)])
+    assert np.any(compiled) and np.any(~compiled[np.hypot(eps1, eps2) < 1])
+    np.testing.assert_array_equal(_orbit_is_invertible(jnp, PB, a1, eps1, eps2), compiled)

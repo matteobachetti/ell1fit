@@ -62,7 +62,9 @@ def _orbit_is_invertible(jnp, pb, a1, eps1, eps2):
     e_squared = eps1 * eps1 + eps2 * eps2
     velocity_over_c = jnp.abs(a1) * 2 * jnp.pi / jnp.abs(pb)
     limit = jnp.sqrt(jnp.where(e_squared < 1, 1 - e_squared, 0.0))
-    return velocity_over_c * (1 - jnp.sign(a1) * eps2) < limit
+    # e < 1 needs its own check: with |eps2| > 1 the left side can be negative,
+    # and so below a limit of 0.
+    return (e_squared < 1) & (velocity_over_c * (1 - jnp.sign(a1) * eps2) < limit)
 
 
 def _deorbit(jnp, lax, times, pb, a1, tasc, eps1, eps2):
