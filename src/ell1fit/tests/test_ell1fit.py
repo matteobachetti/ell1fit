@@ -590,7 +590,7 @@ def test_parfile_warns_when_pint_would_compute_another_orbit(tmp_path, caplog, e
 def test_quoted_error_of_pint_ell1_is_the_real_one(om):
     """The error of PINT's ELL1 used for that warning must match PINT itself."""
     import astropy.units as u
-    from pint import ls
+    from astropy.constants import c
     from pint.models.stand_alone_psr_binaries.ELL1_model import ELL1model
 
     from ..create_parfile import pint_ell1_error
@@ -605,7 +605,7 @@ def test_quoted_error_of_pint_ell1_is_the_real_one(om):
         TASC=56682 * u.day,
         EPS1=eps1 * u.dimensionless_unscaled,
         EPS2=eps2 * u.dimensionless_unscaled,
-        A1=A1 * ls,
+        A1=A1 * u.s * c,
     )
     exact = times - simple_ell1_deorbit_numba(times, PB, A1, 0.0, eps1, eps2)
     difference = np.ptp(ell1.binary_delay().to_value(u.s) - exact) / 2

@@ -90,7 +90,7 @@ def test_agrees_with_the_dd_model_of_pint(e):
     whose next term limits the comparison to some 1e-7 s at e = 0.5.
     """
     import astropy.units as u
-    from pint import ls
+    from astropy.constants import c
     from pint.models.stand_alone_psr_binaries.DD_model import DDmodel
 
     om, tasc = 0.7, 56682.0
@@ -103,7 +103,7 @@ def test_agrees_with_the_dd_model_of_pint(e):
         T0=(tasc + (om / (2 * np.pi) * PB + constant) / 86400) * u.day,
         ECC=e * u.dimensionless_unscaled,
         OM=om * u.rad,
-        A1=A1 * ls,
+        A1=A1 * u.s * c,
     )
     expected = dd.binary_delay().to_value(u.s) + constant
 
